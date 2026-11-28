@@ -3,7 +3,11 @@
 Release [0.30.0](https://github.com/beyond10x/substrate/releases/tag/0.30.0), published on 28 November 2026,
 is the latest release. These lines were written with its release-prepare change, before its tag
 existed: its commit, its tag-push run and the carrier of its lane records were not observed, and
-the GitHub release states them. The release before it, `0.28.0`, is at commit `e7faf3b`
+the GitHub release states them. The release before it, `0.29.0`, is at commit `1a10a30`, 52
+commits after `0.28.0` (2026-11-28: `git rev-parse --short=7 '0.29.0^{commit}'` and
+`git rev-list --count 0.28.0..0.29.0`), tag-push release run
+[`45890610128`](https://github.com/beyond10x/substrate/actions/runs/45890610128).
+Release `0.28.0` is at commit `e7faf3b`
 (2026-11-26: `git rev-parse --short=7 '0.28.0^{commit}'`), tag-push release run
 [`45630566073`](https://github.com/beyond10x/substrate/actions/runs/45630566073).
 Release `0.27.0` is at commit `c5f0b87`
@@ -20,10 +24,10 @@ Release `0.25.0` is at commit `ca9cdc4`, tag-push release run
 `0.24.0` at commit `85da2e2`, tag-push release run
 [`45025006989`](https://github.com/beyond10x/substrate/actions/runs/45025006989).
 Release `0.30.0` advertises `substrate-wire/0.31.0` (`ADVERTISED_CONTRACT_BUNDLE` in
-`crates/substrate-wire/src/lib.rs`). The release before it, `0.28.0`, advertised the same
-bundle at its tag; `0.27.0` advertised `substrate-wire/0.28.0`. `cargo xtask check-docs` holds these lines, and
+`crates/substrate-wire/src/lib.rs`). The release before it, `0.29.0`, advertised
+`substrate-wire/0.29.0` at its tag, as `0.28.0` did; `0.27.0` advertised `substrate-wire/0.28.0`. `cargo xtask check-docs` holds these lines, and
 the two below that name the latest tag and release, to the workspace version. The rows below were
-not observed again for `0.29.0`: each keeps the date and the release it states.
+not observed again for `0.30.0`: each keeps the date and the release it states.
 
 **Observed:** 2026-10-29 for every row that states that date and the command it was read from, on
 `main` at `f2fd606` (`git rev-parse --short HEAD`), the commit tagged `0.16.1`; a row that states

@@ -49,11 +49,11 @@ Release 0.30.0 adds:
 
 | Area | State |
 |---|---|
-| release archives | static musl daemon and CLI |
-| host driver | builds for musl and older glibc |
-| run observation | `usage` of time, memory and processes |
-| `oci` adapter | `unattributed_kill` for an unexplained kill |
-| contract bundle | unchanged |
+| contract bundle | `substrate-wire/0.31.0`, after `0.30.0` |
+| images | upload and run (`--image-store`) |
+| image store | bounded per subject and deployment |
+| local endpoint | apertures to Unix sockets |
+| daemon socket | appears once it accepts |
 
 The Kubernetes namespace driver's limits are in the
 [deployment guide](./guides/deployment.md#kubernetes-namespace-driver).
@@ -61,7 +61,7 @@ The Kubernetes namespace driver's limits are in the
 ## Explicitly absent
 
 - general workspace backup/restore snapshots (reconciliation snapshots recover observed resource state)
-- workloads, images, volumes, and endpoints
+- workloads, volumes, and endpoints
 - a Docker driver behind the daemon; the `oci` and `pod` confinement adapters run in the host
   crate, not behind the daemon
 - sessions through the Kubernetes namespace driver: a raw-pipe start is `session.unserved` and a
