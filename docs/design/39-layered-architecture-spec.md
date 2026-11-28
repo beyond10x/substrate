@@ -1,6 +1,6 @@
 # Design 39: a layered architecture specification of Substrate in ESS
 
-Status: draft, 2026-11-28. Nothing in it is decided: § 16 lists the open questions, each with a
+Status: draft, 2026-11-28. D1 is decided (§ 16); the other open questions in § 16 each carry a
 recommended default. Written against `main` at `3a4ff6f083`, the images branch
 `wave/2026-11-28-images-wire` at `4d9608f97b` (bundle `0.31.0`) and the workload branch
 `wave/2026-11-28-workload-driver` at `126adf37f0` (bundle `0.32.0`, a local branch that was not on
@@ -955,7 +955,7 @@ Each has a default, the option this document recommends.
 - **D1. Layer order.** A: C, clients, contract, admission, resources, ledger, driver contract,
   backends and mechanisms, as § 3.1. B: the starting order, ledger above resources (the code calls
   the other way, § 3.1). C: one "service" layer for admission, resources and ledger, as
-  `architecture/overview.md`. **Default A.**
+  `architecture/overview.md`. **Decided A** by the owner, 2026-11-28 ("d1A").
 - **D2. Folding.** A: satellites and a validate-only architecture root (§ 9). B: one root, one
   suite. C: a composition. **Default A.**
 - **D3. Encoding the layer until F1 exists.** A: `refs: ["substrate-layer:<name>"]` on each component.
