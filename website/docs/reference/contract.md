@@ -81,7 +81,7 @@ like any other directory. Send the segment as written: a client that removes dot
 `/files/` and gets 404. Every other file route refuses `.` with `workspace.path-escape`. A daemon
 that predates the root page answers that code too, and a client may then fall back to the tree.
 
-Release `0.29.0` advertises `substrate-wire/0.31.0` in `x-b10x-contract` and its inner
+Release `0.30.0` advertises `substrate-wire/0.31.0` in `x-b10x-contract` and its inner
 `bundle.json` SHA-256 in `x-b10x-contract-bundle-sha256`. The two headers are one claim. The signed
 outer OCI manifest has a different digest, because it identifies the distribution package and not
 the inner contract manifest.
@@ -90,7 +90,7 @@ the inner contract manifest.
 `/v1/sessions` in bundle `0.15.0`, and no `/v1/pipe-sessions` compatibility alias is served.
 
 Frozen compatibility declarations and route/schema details are in the
-[0.31.0 bundle](https://github.com/beyond10x/substrate/tree/0.29.0/contracts/substrate-wire/0.31.0).
+[0.31.0 bundle](https://github.com/beyond10x/substrate/tree/0.30.0/contracts/substrate-wire/0.31.0).
 See [system model and derivation](../concepts/model.md) for which artifacts are generated and
 [status](../status.md) for release maturity.
 
@@ -177,6 +177,24 @@ Read [operations and observations](../concepts/operations.md) for retry semantic
 Earlier bundle directories remain immutable. A source contract promotion is not by itself a signed
 daemon release. Consumers must pin and test the matching SDK/daemon revision. The SDK refuses an
 older daemon's contract before issuing mutations.
+
+### `0.31.0`
+
+`0.31.0` adds six routes and keeps the 45 routes of `0.30.0`. It publishes the
+[images](#images) of ADR 0055: a root filesystem received as a gzip-compressed tar in chunks,
+named by the sha256 of its bytes, and the optional `image` on both starts, which the applied
+record echoes. The optional fact `image.archive` states the store's bounds, the events
+`image.created` and `image.deleted` name the digest, and sixteen refusal codes are published,
+each with a vector. A start without the new member serializes and hashes as on `0.30.0`.
+
+### `0.30.0`
+
+`0.30.0` adds no route and publishes the local endpoint of ADR 0054: an aperture the operator
+declares whose destination is a directory of Unix sockets, listed in `exec.egress-apertures`
+with destination `local:<port>` only after its mechanism was proved, an applied aperture with
+mechanism `local-endpoint-forwarder`, and the optional `sandbox.local_endpoint_key` on both
+starts. Three refusal codes are published, each with a vector. A start without the new member
+serializes and hashes as on `0.29.0`.
 
 ### `0.29.0`
 
