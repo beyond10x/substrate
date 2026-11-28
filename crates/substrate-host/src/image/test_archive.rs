@@ -83,7 +83,10 @@ impl Tar {
         })
     }
 
+    /// A symbolic link `name` to `target`. A target over the ustar field's 100 bytes is carried
+    /// whole by a pax `linkpath` record before the header.
     pub(crate) fn symlink(&mut self, name: &str, target: &str) -> &mut Self {
+        self.long_link(target);
         self.header(&Header {
             mode: 0o777,
             link: target.as_bytes(),
@@ -91,11 +94,20 @@ impl Tar {
         })
     }
 
+    /// A hard link `name` to `target`, a target over 100 bytes carried as `symlink` carries it.
     pub(crate) fn hard_link(&mut self, name: &str, target: &str) -> &mut Self {
+        self.long_link(target);
         self.header(&Header {
             link: target.as_bytes(),
             ..Header::new(name.as_bytes(), b'1')
         })
+    }
+
+    /// A pax `linkpath` record for a target the 100-byte ustar field cannot hold.
+    fn long_link(&mut self, target: &str) {
+        if target.len() > 100 {
+            self.pax(&[("linkpath", target.as_bytes())]);
+        }
     }
 
     pub(crate) fn special(&mut self, name: &str, flag: u8) -> &mut Self {
