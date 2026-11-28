@@ -1380,6 +1380,7 @@ impl OciAdapter {
 /// A writable-roots-only start input, for the wire's lexical rules on writable roots.
 fn writable_input(profile: &ConfinementProfile) -> ExecStartInput {
     ExecStartInput {
+        image: None,
         workspace: String::new(),
         argv: Vec::new(),
         env: ExecEnvironment {

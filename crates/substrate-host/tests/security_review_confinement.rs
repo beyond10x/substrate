@@ -532,6 +532,7 @@ mod egress_listener_review {
 
     fn exec_input(snapshot: &str, argv: &[&str], aperture: bool, wait: bool) -> ExecStartInput {
         ExecStartInput {
+            image: None,
             writable_roots: Vec::new(),
             read_only_roots: Vec::new(),
             read_only_files: Vec::new(),

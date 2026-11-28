@@ -15,6 +15,9 @@ use super::events::{
 use super::execs::{
     exec_get, exec_lease_renew, exec_output_get, exec_retire, exec_signal, exec_start,
 };
+use super::images::{
+    image_chunk, image_complete, image_create, image_delete, image_get, image_list,
+};
 use super::metrics::{metrics_get, metrics_stream};
 use super::process_events::process_events;
 use super::processes::{
@@ -98,6 +101,11 @@ fn router_for(app: Arc<App>, transport: SessionTransport) -> Router {
                 )
                 .route_layer(middleware::from_fn(v2_envelope)),
         )
+        // ADR 0055: the image family, under the `exec` scope of a hosted listener.
+        .route("/v1/images", get(image_list).post(image_create))
+        .route("/v1/images/{digest}", get(image_get).delete(image_delete))
+        .route("/v1/images/{digest}/chunks", post(image_chunk))
+        .route("/v1/images/{digest}/complete", post(image_complete))
         .route("/v1/execs", post(exec_start))
         .route("/v1/execs/{exec_id}", get(exec_get).delete(exec_retire))
         .route("/v1/execs/{exec_id}/output", get(exec_output_get))

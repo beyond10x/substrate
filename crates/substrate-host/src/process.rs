@@ -76,6 +76,29 @@ const MAX_EXEC_NESTED_CGROUPS: usize = 256;
 /// (invariant 3).
 pub(crate) const USER_NAMESPACE_ARGV: [&str; 2] = ["--unshare-user", "--disable-userns"];
 
+/// The host's system paths the base view binds read-only, which an image view replaces (ADR 0055
+/// decision 7).
+const BASE_SYSTEM_BINDS: [&str; 15] = [
+    "--ro-bind",
+    "/usr",
+    "/usr",
+    "--ro-bind-try",
+    "/bin",
+    "/bin",
+    "--ro-bind-try",
+    "/lib",
+    "/lib",
+    "--ro-bind-try",
+    "/lib64",
+    "/lib64",
+    // Links into the system paths above, which a Debian-family host's `/usr/bin` names point
+    // through (`/usr/bin/cc -> /etc/alternatives/cc`); without it they dangle. The only part of
+    // `/etc` the base view carries (ADR 0049 decision 1).
+    "--ro-bind-try",
+    "/etc/alternatives",
+    "/etc/alternatives",
+];
+
 /// Moves the calling process into the cgroup whose `cgroup.procs` is open at `procs`.
 ///
 /// Runs inside `pre_exec`, before anything else: one async-signal-safe `write`, no allocation.
@@ -230,6 +253,10 @@ struct Execution {
     /// again on every signal and every maintenance round, and the entry is carried into
     /// [`ProcessRuntime::unproven`] when the daemon acknowledges the observation.
     cgroup_unproven: AtomicBool,
+    /// The tree an image run is bound on, held while any process of the run may still use it:
+    /// `run_child` releases it once the run's cgroup is proven empty, and an unproven run keeps
+    /// it until this record goes (ADR 0055 decision 6).
+    image: Mutex<Option<crate::image::ImageHold>>,
 }
 
 struct PipeState {
@@ -718,6 +745,7 @@ impl Execution {
             started_at,
             scratch,
             cgroup_unproven: AtomicBool::new(false),
+            image: Mutex::new(None),
         }
     }
 }
@@ -750,6 +778,9 @@ pub struct ProcessRuntime {
     exec_denied_paths_proved: bool,
     /// The local endpoint sockets live runs hold (ADR 0054 decision 6).
     local_endpoint_claims: crate::local_endpoint::Claims,
+    /// The image store, only where the open's probe proved the image view (ADR 0055 decision
+    /// 8). `None` refuses every start that names an image `image.archive-unserved`.
+    images: Option<crate::image::ImageStore>,
 }
 
 impl ProcessRuntime {
@@ -780,6 +811,7 @@ impl ProcessRuntime {
             exec_subpaths_proved,
             exec_denied_paths_proved: false,
             local_endpoint_claims: crate::local_endpoint::Claims::default(),
+            images: None,
             executions: Arc::new(Mutex::new(HashMap::new())),
             reservations: Arc::new(Mutex::new(HashSet::new())),
             unproven: Arc::new(Mutex::new(HashMap::new())),
@@ -1118,6 +1150,7 @@ impl ProcessRuntime {
             None,
             AdapterStart::default(),
             &lists,
+            None,
         )
         .await
     }
@@ -1134,7 +1167,7 @@ impl ProcessRuntime {
         adapter: AdapterStart,
         lists: ExecLists,
     ) -> DispatchOutcome<ExecObservation> {
-        self.start_inner(id, workspace, &[], input, None, adapter, &lists)
+        self.start_inner(id, workspace, &[], input, None, adapter, &lists, None)
             .await
     }
 
@@ -1145,6 +1178,18 @@ impl ProcessRuntime {
         workspace: &Path,
         git_roots: &[crate::GitRootBinding],
         input: &ExecStartInput,
+    ) -> DispatchOutcome<ExecObservation> {
+        self.start_wire(id, workspace, git_roots, input, None).await
+    }
+
+    /// A wire exec start, on the host's base view or on `image`: the lists are the start's own.
+    async fn start_wire(
+        &self,
+        id: &str,
+        workspace: &Path,
+        git_roots: &[crate::GitRootBinding],
+        input: &ExecStartInput,
+        image: Option<&str>,
     ) -> DispatchOutcome<ExecObservation> {
         let lists = match ExecLists::requested(&input.sandbox) {
             Ok(lists) => lists,
@@ -1158,8 +1203,39 @@ impl ProcessRuntime {
             None,
             AdapterStart::default(),
             &lists,
+            image,
         )
         .await
+    }
+
+    /// [`Self::start_with_git_roots`] on the published tree `image` of the driver's image store
+    /// (ADR 0055 decision 7): the tree's top-level entries replace the host's system paths in
+    /// the view, read-only, and the tree is held until the run's cgroup is proven empty.
+    pub async fn start_on_image(
+        &self,
+        id: &str,
+        workspace: &Path,
+        git_roots: &[crate::GitRootBinding],
+        input: &ExecStartInput,
+        image: &str,
+    ) -> DispatchOutcome<ExecObservation> {
+        self.start_wire(id, workspace, git_roots, input, Some(image))
+            .await
+    }
+
+    /// [`Self::start_pipe_with_git_roots`] on the published tree `image`, as
+    /// [`Self::start_on_image`] runs an exec. A `pty` session on an image is refused
+    /// `session.pty-unserved`.
+    pub async fn start_pipe_on_image(
+        &self,
+        id: &str,
+        workspace: &Path,
+        git_roots: &[crate::GitRootBinding],
+        input: &PipeSessionStartInput,
+        image: &str,
+    ) -> DispatchOutcome<ExecObservation> {
+        self.start_pipe_inner(id, workspace, git_roots, input, Some(image))
+            .await
     }
 
     /// Starts a confined process with bounded live stdin/stdout/stderr pipes.
@@ -1180,6 +1256,18 @@ impl ProcessRuntime {
         workspace: &Path,
         git_roots: &[crate::GitRootBinding],
         input: &PipeSessionStartInput,
+    ) -> DispatchOutcome<ExecObservation> {
+        self.start_pipe_inner(id, workspace, git_roots, input, None)
+            .await
+    }
+
+    async fn start_pipe_inner(
+        &self,
+        id: &str,
+        workspace: &Path,
+        git_roots: &[crate::GitRootBinding],
+        input: &PipeSessionStartInput,
+        image: Option<&str>,
     ) -> DispatchOutcome<ExecObservation> {
         // **The mode gate is outermost, and nothing precedes it at either entry point.** That is
         // the whole ordering rule, and it is a rule rather than a preference because the two ports
@@ -1273,6 +1361,7 @@ impl ProcessRuntime {
             Some(settings),
             AdapterStart::default(),
             &lists,
+            image,
         )
         .await
     }
@@ -1345,6 +1434,152 @@ impl ProcessRuntime {
         self
     }
 
+    /// Records the image store the open proved the image view for (ADR 0055 decision 8):
+    /// without it every start that names an image is refused `image.archive-unserved`.
+    #[must_use]
+    pub(crate) fn serving_images(mut self, store: Option<crate::image::ImageStore>) -> Self {
+        self.images = store;
+        self
+    }
+
+    /// What a start that names an image is refused before anything is pinned (ADR 0055
+    /// decisions 7 and 8), in this order: the digest's form, the store's fact, an executable
+    /// list, `PWD` in `env.set`, and a controlling terminal, whose `setsid --ctty` stage is a
+    /// host program the image view does not hold.
+    fn admit_image_shape(
+        &self,
+        digest: &str,
+        input: &ExecStartInput,
+        lists: &ExecLists,
+        terminal: bool,
+    ) -> Result<(), DriverError> {
+        use crate::image::view::ADDRESS;
+        if crate::image::digest_hex(digest).is_err() {
+            return Err(DriverError::refused(
+                crate::image::IMAGE_DIGEST_INVALID,
+                "An image is named by `sha256:` and 64 lower-case hex digits.",
+                ADDRESS,
+            ));
+        }
+        if self.images.is_none() {
+            return Err(DriverError::unserved(
+                crate::image::IMAGE_ARCHIVE_UNSERVED,
+                "This host did not prove a run on an image, so a start that names one is not \
+                 started.",
+                ADDRESS,
+            ));
+        }
+        if !lists.is_empty() || input.sandbox.exec_subpaths.is_some() {
+            return Err(DriverError::unserved(
+                crate::image::IMAGE_EXEC_LISTS_UNSERVED,
+                "A run on an image is not held to an executable list: the driver judges a list \
+                 against the host's system paths, which the image replaces.",
+                ADDRESS,
+            ));
+        }
+        if input.env.set.contains_key("PWD") {
+            return Err(DriverError::refused(
+                crate::image::IMAGE_ENV_PWD_UNSERVED,
+                "A run on an image starts its program with no environment stage, so `PWD` is \
+                 bubblewrap's and cannot be set.",
+                "env.set",
+            ));
+        }
+        if terminal {
+            return Err(DriverError::unserved(
+                substrate_wire::SESSION_PTY_UNSERVED,
+                "A run on an image is given no controlling terminal: taking one needs a host \
+                 program the image view does not hold.",
+                "mode",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Holds the tree of `digest` and pins its view for one start, after every mount of the
+    /// start was pinned: each mount target beneath a tree entry must be in the tree (ADR 0055
+    /// decision 7).
+    #[allow(clippy::too_many_arguments)] // Every mount the start pinned is a target to check.
+    fn prepare_image(
+        &self,
+        digest: &str,
+        input: &ExecStartInput,
+        capsule: bool,
+        read_only_roots: &[crate::read_only_roots::PinnedRoot],
+        read_only_files: &[crate::read_only_files::PinnedFile],
+        writable_roots: &[crate::writable_roots::PinnedWritableRoot],
+    ) -> Result<(crate::image::ImageHold, crate::image::view::ImageView), DriverError> {
+        use crate::image::view::{ImageView, MountTarget, TargetKind, shadowed_names};
+        let Some(store) = self.images.as_ref() else {
+            return Err(DriverError::unserved(
+                crate::image::IMAGE_ARCHIVE_UNSERVED,
+                "This host did not prove a run on an image, so a start that names one is not \
+                 started.",
+                crate::image::view::ADDRESS,
+            ));
+        };
+        let hold = store.hold(digest).map_err(|error| match error {
+            crate::image::ImageError::NotFound => DriverError {
+                class: crate::DriverErrorClass::NotFound,
+                code: crate::image::IMAGE_NOT_FOUND,
+                message: "The image store holds no tree of this digest.".to_owned(),
+                address: Some(crate::image::view::ADDRESS.to_owned()),
+                retriable: false,
+            },
+            crate::image::ImageError::DigestInvalid => DriverError::refused(
+                crate::image::IMAGE_DIGEST_INVALID,
+                "An image is named by `sha256:` and 64 lower-case hex digits.",
+                crate::image::view::ADDRESS,
+            ),
+            other => DriverError::failed("image.view-failed", format!("image view: {other}")),
+        })?;
+        let view = ImageView::pin(
+            hold.root(),
+            shadowed_names(capsule, input.scratch.is_some()),
+        )?;
+        let listed =
+            (!input.sandbox.apertures.is_empty()).then_some(input.sandbox.apertures.as_slice());
+        let apertures = Self::select_apertures(
+            &self.config,
+            self.capability.facts.exec_egress_apertures.as_ref(),
+            &input.sandbox,
+            listed,
+        )
+        .is_ok_and(|apertures| !apertures.is_empty());
+        let mut targets = Vec::new();
+        targets.extend(read_only_roots.iter().map(|root| MountTarget {
+            path: root.mount(),
+            kind: TargetKind::Directory,
+            address: "read_only_roots",
+        }));
+        targets.extend(writable_roots.iter().map(|root| MountTarget {
+            path: root.mount(),
+            kind: TargetKind::Directory,
+            address: "writable_roots",
+        }));
+        targets.extend(read_only_files.iter().map(|file| MountTarget {
+            path: file.mount(),
+            kind: TargetKind::File,
+            address: "read_only_files",
+        }));
+        if apertures {
+            targets.push(MountTarget {
+                path: substrate_wire::APERTURE_HOSTS_PATH,
+                kind: TargetKind::File,
+                address: "sandbox.apertures",
+            });
+            if self.config.ca_bundle.is_some() {
+                targets.push(MountTarget {
+                    path: substrate_wire::APERTURE_CA_BUNDLE_PATH,
+                    kind: TargetKind::File,
+                    address: "sandbox.apertures",
+                });
+            }
+        }
+        view.require_targets(&targets)?;
+        Ok((hold, view))
+    }
+
     /// This start's executable gate, or `None` for a start without a list, whose argv is then
     /// what it was before the lists existed (design 35 D5). Every entry and the program are
     /// located in the mounts the start pinned, and each one the view cannot carry is its named
@@ -1406,7 +1641,20 @@ impl ProcessRuntime {
         pipe_settings: Option<PipeSettings>,
         adapter: AdapterStart,
         lists: &ExecLists,
+        image: Option<&str>,
     ) -> DispatchOutcome<ExecObservation> {
+        // ADR 0055 decision 7, before the executable lists are judged: a run on an image is
+        // never held to one, whatever this host proved of them.
+        if let Some(digest) = image
+            && let Err(error) = self.admit_image_shape(
+                digest,
+                input,
+                lists,
+                pipe_settings.is_some_and(|settings| settings.window.is_some()),
+            )
+        {
+            return DispatchOutcome::NotDispatched(error);
+        }
         if let Err(error) = self.exec_lists_served(lists) {
             return DispatchOutcome::NotDispatched(error);
         }
@@ -1471,6 +1719,22 @@ impl ProcessRuntime {
         ) {
             Ok(value) => value,
             Err(error) => return DispatchOutcome::NotDispatched(error),
+        };
+        // Held from here to the end of the run, and pinned in the objects the mounts bind: a
+        // mount target the read-only tree does not hold is refused without running anything.
+        let (image_hold, image_view) = match image {
+            Some(digest) => match self.prepare_image(
+                digest,
+                input,
+                capsule.is_some(),
+                &read_only_roots,
+                &read_only_files,
+                &writable_roots,
+            ) {
+                Ok((hold, view)) => (Some(hold), Some(view)),
+                Err(error) => return DispatchOutcome::NotDispatched(error),
+            },
+            None => (None, None),
         };
         let permit =
             match ActivePermit::acquire(Arc::clone(&self.active), self.config.max_concurrent_execs)
@@ -1620,6 +1884,7 @@ impl ProcessRuntime {
             &read_only_roots,
             &writable_roots,
             gate.as_ref(),
+            image_view.as_ref(),
         ) {
             Ok(value) => value,
             Err(error) => return contain_cgroup(&cgroup, error),
@@ -1656,6 +1921,12 @@ impl ProcessRuntime {
             )
             // The helper's sealed bytes, which bubblewrap copies into the view and closes.
             .chain(gate.as_ref().map(|gate| gate.descriptor.as_raw_fd()))
+            // The image's top-level entries, which bubblewrap binds and closes.
+            .chain(
+                image_view
+                    .iter()
+                    .flat_map(crate::image::view::ImageView::raw_fds),
+            )
             .collect::<Vec<_>>();
         retained.extend(
             workspace_fds
@@ -1710,6 +1981,7 @@ impl ProcessRuntime {
         drop(command);
         // bubblewrap holds its own copies now; the driver keeps none for the life of a waited exec.
         drop(read_only_roots);
+        drop(image_view);
         // What was bound, taken from the pinned roots before they go, never from the request:
         // the host path is the declared one the descriptor was opened from (ADR 0038 decision 6).
         let applied_writable_roots = writable_roots
@@ -1808,6 +2080,11 @@ impl ProcessRuntime {
 
         let applied_capsule = capsule.as_ref().map(|value| value.applied.clone());
         let applied = AppliedConfinement {
+            // ADR 0055 decision 8: the digest of the tree the run is bound on, as the store
+            // observed it.
+            image: image_hold.as_ref().map(|hold| substrate_wire::ImageRef {
+                digest: hold.digest(),
+            }),
             requires: input.sandbox.requires.clone(),
             writable_roots: applied_writable_roots,
             capability_snapshot: self.capability.snapshot.clone(),
@@ -1947,6 +2224,7 @@ impl ProcessRuntime {
             started_at,
             scratch.as_ref().map(|scratch| scratch.observation.clone()),
         ));
+        *execution.image.lock() = image_hold;
         tracking.install(Arc::clone(&execution));
         let timeout = Duration::from_millis(input.limits.timeout_ms);
         let cpu_budget_micros = input.limits.cpu_millis.saturating_mul(1_000);
@@ -2222,6 +2500,13 @@ impl ProcessRuntime {
             .ok()?
             .process_limit_hits()
             .ok()
+    }
+
+    /// Whether exec `id` still holds the tree of the image it runs on: `false` for an exec not
+    /// tracked, one started on no image, and one whose run released its tree.
+    pub(crate) fn holds_image(&self, id: &str) -> bool {
+        let tracked = self.executions.lock().get(id).cloned();
+        tracked.is_some_and(|execution| execution.image.lock().is_some())
     }
 
     fn execution(&self, id: &str) -> Result<Arc<Execution>, DriverError> {
@@ -3276,6 +3561,7 @@ impl ProcessRuntime {
             &read_only_roots,
             &[],
             gate.as_ref(),
+            None,
         )?;
         let command = command.as_std();
         Ok((
@@ -3320,6 +3606,7 @@ impl ProcessRuntime {
         read_only_roots: &[crate::read_only_roots::PinnedRoot],
         writable_roots: &[crate::writable_roots::PinnedWritableRoot],
         gate: Option<&GateStart>,
+        image: Option<&crate::image::view::ImageView>,
     ) -> Result<(Command, File), DriverError> {
         // Above the slot range, close-on-exec: a slot declared at the profile's original number
         // would otherwise become the program bubblewrap installs. `start` clears the flag in the
@@ -3346,6 +3633,15 @@ impl ProcessRuntime {
                     .stderr(Stdio::piped());
             }
             ChildChannel::Terminal(descriptors) => {
+                // ADR 0055 decision 7: `setsid --ctty` below is a host program, which an image
+                // view does not hold. `admit_image_shape` refused the pair first.
+                if image.is_some() {
+                    return Err(DriverError::unserved(
+                        substrate_wire::SESSION_PTY_UNSERVED,
+                        "A run on an image is given no controlling terminal.",
+                        "mode",
+                    ));
+                }
                 // Design 35 D29: on a start with a list the helper is the first program of the
                 // view. `setsid --ctty` below would be a program before it, started by the
                 // host's loader, so this argv is never built.
@@ -3369,29 +3665,16 @@ impl ProcessRuntime {
             "--new-session",
             "--die-with-parent",
             "--clearenv",
-            "--ro-bind",
-            "/usr",
-            "/usr",
-            "--ro-bind-try",
-            "/bin",
-            "/bin",
-            "--ro-bind-try",
-            "/lib",
-            "/lib",
-            "--ro-bind-try",
-            "/lib64",
-            "/lib64",
-            // Links into the system paths above, which a Debian-family host's `/usr/bin` names
-            // point through (`/usr/bin/cc -> /etc/alternatives/cc`); without it they dangle. The
-            // only part of `/etc` the base view carries (ADR 0049 decision 1).
-            "--ro-bind-try",
-            "/etc/alternatives",
-            "/etc/alternatives",
-            "--proc",
-            "/proc",
-            "--dev",
-            "/dev",
         ]);
+        // An image run's view holds the tree's top-level entries in place of the host's system
+        // paths, and nothing of the host's `/usr`, `/bin`, `/lib`, `/lib64` or
+        // `/etc/alternatives` (ADR 0055 decision 7). The fixed mounts below come after.
+        if let Some(image) = image {
+            command.args(image.args());
+        } else {
+            command.args(BASE_SYSTEM_BINDS);
+        }
+        command.args(["--proc", "/proc", "--dev", "/dev"]);
         // The operator's size, else the kernel default (ADR 0049 decision 2). `HostDriver::open`
         // refused a bubblewrap that does not take `--size`, so it is applied or nothing starts.
         if let Some(bytes) = self.config.tmp_bytes {
@@ -3508,6 +3791,10 @@ impl ProcessRuntime {
                 gate.lists
                     .options_with(&listed_environment(&input.env, slot_mapping, ca_bundle)),
             );
+        } else if image.is_some() {
+            // ADR 0055 decision 7: `/usr/bin/env` is a host program the image view does not
+            // hold, so the program starts with no stage before it and `PWD` is bubblewrap's.
+            // `admit_image_shape` refused a start whose `env.set` names `PWD`.
         } else {
             // Bubblewrap injects PWD after `--clearenv`; remove that implementation detail
             // before exec, then restore it only when the closed request explicitly supplied PWD.
@@ -3803,7 +4090,11 @@ async fn run_child(
     // owned by `apertures`, so killing and reaping the relays cannot invalidate them and no relay
     // can increment a counter after the observation is built.
     let cgroup_reconciled = reconcile_cgroup(&cgroup).await;
-    if !cgroup_reconciled {
+    if cgroup_reconciled {
+        // No process of the run is left to read the tree: the store may delete it once the
+        // terminal observation is published (ADR 0055 decision 6).
+        drop(execution.image.lock().take());
+    } else {
         // Recorded before the observation is published, so no acknowledgement can forget the
         // tree before it is known to need another kill.
         execution.cgroup_unproven.store(true, Ordering::Release);
@@ -5818,6 +6109,7 @@ mod tests {
                 signal: None,
             });
             observation.resource.applied = Some(substrate_wire::AppliedConfinement {
+                image: None,
                 requires: None,
                 writable_roots: Vec::new(),
                 capability_snapshot: format!("sha256:{}", "7".repeat(64)),
@@ -6498,6 +6790,7 @@ mod tests {
         };
         let runtime = ProcessRuntime::new(config, capability).expect("runtime");
         let input = ExecStartInput {
+            image: None,
             writable_roots: Vec::new(),
             read_only_roots: Vec::new(),
             read_only_files: Vec::new(),
@@ -6818,6 +7111,7 @@ mod tests {
         config.bubblewrap = std::env::current_exe().expect("test executable");
         let runtime = ProcessRuntime::new(config, capability).unwrap();
         let input = ExecStartInput {
+            image: None,
             writable_roots: Vec::new(),
             read_only_roots: Vec::new(),
             read_only_files: Vec::new(),
@@ -7105,6 +7399,7 @@ mod tests {
 
     fn pty_exec_input(snapshot: &str) -> ExecStartInput {
         ExecStartInput {
+            image: None,
             writable_roots: Vec::new(),
             read_only_roots: Vec::new(),
             read_only_files: Vec::new(),
@@ -9512,6 +9807,7 @@ mod tests {
                 &[],
                 &[],
                 None,
+                None,
             )
             .expect("the exec argv builds");
         command
@@ -9583,6 +9879,7 @@ mod tests {
                 &[],
                 &[],
                 gate,
+                None,
             )
             .expect("the exec argv builds");
         command
@@ -9806,6 +10103,7 @@ mod tests {
                 &[],
                 &[],
                 gate,
+                None,
             )
         };
         let Err(error) = build(Some(&gate)) else {
@@ -10001,6 +10299,7 @@ mod tests {
                         terminal,
                         AdapterStart::default(),
                         &lists,
+                        None,
                     )
                     .await
             }
@@ -10514,6 +10813,7 @@ mod tests {
                 &[],
                 &[],
                 None,
+                None,
             )
             .expect("the exec argv builds");
         let argv: Vec<String> = command
@@ -10604,6 +10904,7 @@ mod tests {
                     &[],
                     &[],
                     &[],
+                    None,
                     None,
                 )
                 .expect("the exec argv builds");
@@ -10704,6 +11005,7 @@ mod tests {
                 &[],
                 &roots,
                 &[],
+                None,
                 None,
             )
             .expect("the exec argv builds");
@@ -10911,7 +11213,9 @@ mod tests {
     /// `probe.rs::the_confinement_floor_probe_asks_for_and_asserts_a_non_nestable_user_namespace`
     /// and `egress.rs::the_throwaway_sandbox_these_cases_open_carries_the_user_namespace_posture`.
     /// The last two read a builder's return value instead of driving a spawn, which is how the
-    /// two argv lists that cannot be pointed at a recorder are still observed.
+    /// two argv lists that cannot be pointed at a recorder are still observed. The image-view
+    /// probe's argv (ADR 0055) is asserted the same way by
+    /// `image_view_tests::the_image_view_probe_carries_the_posture_and_no_host_system_path`.
     ///
     /// The source scan below is **not** a fallback for any of them, and an earlier revision of
     /// this comment wrongly said it was. It asserts that one line carries the literal, and every
@@ -11132,6 +11436,7 @@ mod adversary_unknown_exec_retry {
 
     fn input(snapshot: &str, argv: &[&str]) -> ExecStartInput {
         ExecStartInput {
+            image: None,
             writable_roots: Vec::new(),
             read_only_roots: Vec::new(),
             read_only_files: Vec::new(),
@@ -11697,3 +12002,7 @@ mod limit_tests {
         });
     }
 }
+
+#[cfg(test)]
+#[path = "image_view_tests.rs"]
+mod image_view_tests;

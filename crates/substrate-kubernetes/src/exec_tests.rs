@@ -268,6 +268,7 @@ fn uid(object: &Value) -> String {
 
 fn input(argv: &[&str]) -> ExecStartInput {
     ExecStartInput {
+        image: None,
         workspace: WORKSPACE.to_owned(),
         argv: argv.iter().map(|part| (*part).to_owned()).collect(),
         env: ExecEnvironment {

@@ -27,6 +27,7 @@ const WORKSPACE: &str = "ws_test";
 
 fn start(snapshot: &str) -> ExecStartInput {
     ExecStartInput {
+        image: None,
         writable_roots: Vec::new(),
         read_only_roots: Vec::new(),
         read_only_files: Vec::new(),

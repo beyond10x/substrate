@@ -525,6 +525,14 @@ pub struct DaemonConfig {
     /// driver's open refuses stops `serve` before it listens; an open that withholds the facts
     /// lets it serve without them.
     pub exec_gate: Option<PathBuf>,
+    /// The image store's directory (`HostConfig::image_store`, ADR 0055 decision 6).
+    ///
+    /// `None` proves no `image.archive` fact: every image create and every start that names an
+    /// image is refused. A directory the open refuses leaves the fact absent; the daemon serves.
+    pub image_store: Option<PathBuf>,
+    /// The bytes of unpacked data the image store holds, every record charged its own unpacked
+    /// bytes (ADR 0055 decision 6, amendment of 2026-11-28); a subject's share is a quarter.
+    pub image_store_bytes: u64,
     /// Operator-declared trusted keys for delegated context (ADR 0011).
     ///
     /// Verifying material only, resolved once at startup. An empty list is a real posture, not a
@@ -681,6 +689,8 @@ impl DaemonConfig {
             writable_roots: Vec::new(),
             ca_bundle: None,
             exec_gate: None,
+            image_store: None,
+            image_store_bytes: crate::DEFAULT_IMAGE_STORE_BYTES,
             delegated_context_keys: Vec::new(),
             require_delegated_context: false,
             tcp: None,
@@ -790,6 +800,7 @@ pub async fn serve(config: DaemonConfig) -> anyhow::Result<()> {
     let configured = Arc::get_mut(&mut app)
         .context("configure capture policy before sharing the application")?;
     configured.allow_unrecorded_sessions = config.allow_unrecorded_sessions;
+    configured.image_store_bytes = config.image_store_bytes;
     configured.local_endpoints = config
         .local_endpoints
         .iter()
@@ -837,10 +848,9 @@ pub async fn serve(config: DaemonConfig) -> anyhow::Result<()> {
         maintenance.abort();
         return result;
     }
-    let listener = UnixListener::bind(&config.socket).context("bind unix socket")?;
+    let listener = bind_api_socket(&config.socket)?;
     let socket_cleanup = SocketCleanup(config.socket.clone());
-    std::fs::set_permissions(&config.socket, std::fs::Permissions::from_mode(0o600))
-        .context("restrict unix socket")?;
+    let listener = UnixListener::from_std(listener).context("register unix socket")?;
     let allowed = config.allow_uids.into_iter().collect::<BTreeSet<_>>();
     let transport_policy = UnixTransportPolicy::production();
     let connection_limits = ConnectionLimits::new(&allowed, transport_policy);
@@ -1126,6 +1136,7 @@ fn check_kubernetes_selection(config: &DaemonConfig) -> anyhow::Result<()> {
         ("writable_roots", !config.writable_roots.is_empty()),
         ("ca_bundle", config.ca_bundle.is_some()),
         ("exec_gate", config.exec_gate.is_some()),
+        ("image_store", config.image_store.is_some()),
     ];
     if let Some((field, _)) = declared.into_iter().find(|(_, declared)| *declared) {
         bail!(
@@ -1172,6 +1183,7 @@ fn open_host_driver(
     host_config.aperture_root = aperture_state_root(&config.state);
     host_config.ca_bundle.clone_from(&config.ca_bundle);
     host_config.exec_gate.clone_from(&config.exec_gate);
+    host_config.image_store.clone_from(&config.image_store);
     // ADR 0036 S2: host processes are served only by a daemon whose one listener is the personal
     // Unix socket, and only once the driver proved the delegated cgroup root usable for process
     // cgroups. Any other daemon opens no driver and publishes no `process.host`; every start it
@@ -2220,6 +2232,101 @@ fn prepare_socket(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The bytes of `sun_path`, the terminating NUL included.
+const SUN_PATH_BYTES: usize = if cfg!(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+)) {
+    104
+} else {
+    108
+};
+
+/// Staging names this process has given API sockets, so two binds in one process never share one.
+static API_SOCKET_STAGINGS: AtomicU64 = AtomicU64::new(0);
+
+/// Binds the API socket so that its path, once it exists, names a socket that listens and is
+/// mode `0600`.
+///
+/// `bind(2)` creates a path before `listen(2)` makes the socket accept, and a client that connects
+/// in between is refused. So the socket is bound, listening and restricted at a staging name in
+/// the same directory, then renamed onto `path`: a client finds no path, or one that accepts.
+/// The staging name is bound by its own path where that fits `sun_path`; otherwise, on Linux,
+/// through `/proc/self/fd/<fd>/<name>`, where `<fd>` holds the directory open.
+fn bind_api_socket(path: &Path) -> anyhow::Result<std::os::unix::net::UnixListener> {
+    let directory = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let name = format!(
+        ".substrate-bind-{}-{}",
+        std::process::id(),
+        API_SOCKET_STAGINGS.fetch_add(1, Ordering::Relaxed)
+    );
+    let staging = directory.join(&name);
+    match std::fs::symlink_metadata(&staging) {
+        Ok(metadata) if metadata.file_type().is_socket() => {
+            std::fs::remove_file(&staging).context("remove stale staging socket")?;
+        }
+        Ok(_) => bail!("socket staging path exists and is not a unix socket"),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error).context("inspect socket staging path"),
+    }
+    let listener = bind_staging(directory, &staging, &name).context("bind unix socket")?;
+    let placed = std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o600))
+        .context("restrict unix socket")
+        .and_then(|()| std::fs::rename(&staging, path).context("place unix socket"));
+    if let Err(error) = placed {
+        let _ = std::fs::remove_file(&staging);
+        return Err(error);
+    }
+    listener
+        .set_nonblocking(true)
+        .context("unix socket nonblocking")?;
+    Ok(listener)
+}
+
+/// Binds the staging entry `name` of `directory`, whose path is `staging`.
+fn bind_staging(
+    directory: &Path,
+    staging: &Path,
+    name: &str,
+) -> io::Result<std::os::unix::net::UnixListener> {
+    if staging.as_os_str().len() < SUN_PATH_BYTES {
+        return std::os::unix::net::UnixListener::bind(staging);
+    }
+    bind_staging_beneath(directory, name)
+}
+
+#[cfg(target_os = "linux")]
+fn bind_staging_beneath(
+    directory: &Path,
+    name: &str,
+) -> io::Result<std::os::unix::net::UnixListener> {
+    use std::os::fd::AsRawFd as _;
+
+    let held = std::fs::File::open(directory)?;
+    std::os::unix::net::UnixListener::bind(format!("/proc/self/fd/{}/{name}", held.as_raw_fd()))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn bind_staging_beneath(
+    directory: &Path,
+    name: &str,
+) -> io::Result<std::os::unix::net::UnixListener> {
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!(
+            "the staging socket {name} beneath {} exceeds the {SUN_PATH_BYTES}-byte limit",
+            directory.display()
+        ),
+    ))
+}
+
 /// Connections the operational listener serves at once; a ninth is closed unanswered.
 const OPS_MAX_CONNECTIONS: usize = 8;
 /// Of those, the connections one source address may hold; a fifth from it is closed unanswered.
@@ -3007,6 +3114,73 @@ mod tests {
         assert!(limits.acquire(1000).is_none());
         drop(accepted);
         assert!(limits.acquire(1000).is_some());
+    }
+
+    /// The API socket's path appears by a rename of a socket that already listens and is mode
+    /// `0600`, never by `bind(2)`: bind creates the path before `listen(2)` makes it accept, and
+    /// a client that connects in between is refused. Held in a short directory, where the
+    /// staging name is bound by its own path, and in one whose path leaves no room for the
+    /// staging name within `sun_path`, where it is bound through the directory's descriptor.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_api_socket_path_appears_listening_and_owner_only() {
+        use nix::sys::inotify::{AddWatchFlags, InitFlags, Inotify};
+        use std::os::fd::AsRawFd as _;
+
+        let short = crate::test_unix_socket::tempdir("substrate.sock");
+        let scratch = tempfile::tempdir().expect("scratch root");
+        let held = std::fs::File::open(scratch.path()).expect("hold the scratch root");
+        let parent = PathBuf::from(format!("/proc/self/fd/{}", held.as_raw_fd()));
+        let long = parent.join("d".repeat(96 - parent.as_os_str().len() - 1));
+        std::fs::create_dir(&long).expect("long directory");
+        assert!(
+            long.join(".substrate-bind-0-0").as_os_str().len() >= 108,
+            "the long directory must leave no room for the staging name"
+        );
+
+        for (directory, name) in [
+            (short.path().to_owned(), "substrate.sock"),
+            (long, "a.sock"),
+        ] {
+            let path = directory.join(name);
+            let watch = Inotify::init(InitFlags::IN_NONBLOCK).expect("inotify");
+            watch
+                .add_watch(
+                    &directory,
+                    AddWatchFlags::IN_CREATE | AddWatchFlags::IN_MOVED_TO,
+                )
+                .expect("watch the directory");
+
+            let listener = bind_api_socket(&path).expect("bind the API socket");
+
+            let events = watch.read_events().expect("directory events");
+            let named = |flag: AddWatchFlags| {
+                events
+                    .iter()
+                    .filter(|event| event.mask.contains(flag))
+                    .filter_map(|event| event.name.clone())
+                    .collect::<Vec<_>>()
+            };
+            assert!(
+                !named(AddWatchFlags::IN_CREATE).contains(&name.into()),
+                "{name} was created by bind: {events:?}"
+            );
+            assert_eq!(
+                named(AddWatchFlags::IN_MOVED_TO),
+                vec![std::ffi::OsString::from(name)],
+                "{events:?}"
+            );
+            let metadata = std::fs::symlink_metadata(&path).expect("socket metadata");
+            assert!(metadata.file_type().is_socket());
+            assert_eq!(metadata.mode() & 0o777, 0o600);
+            let entries = std::fs::read_dir(&directory)
+                .expect("list the directory")
+                .map(|entry| entry.expect("entry").file_name())
+                .collect::<Vec<_>>();
+            assert_eq!(entries, vec![std::ffi::OsString::from(name)]);
+            let _client = std::os::unix::net::UnixStream::connect(&path).expect("connect");
+            listener.accept().expect("the connection is pending");
+        }
     }
 
     #[test]

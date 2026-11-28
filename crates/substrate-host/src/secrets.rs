@@ -506,6 +506,7 @@ mod tests {
 
     fn exec_input(slots: Vec<SecretSlotRequest>) -> ExecStartInput {
         ExecStartInput {
+            image: None,
             writable_roots: Vec::new(),
             workspace: "ws_test".to_owned(),
             argv: vec!["/usr/bin/true".to_owned()],
@@ -726,6 +727,7 @@ mod tests {
         assert!(!hash.contains(SENTINEL));
 
         let applied = AppliedConfinement {
+            image: None,
             requires: None,
             writable_roots: Vec::new(),
             workspace_access: substrate_wire::WorkspaceAccess::ReadWrite,

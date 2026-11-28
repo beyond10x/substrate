@@ -39,6 +39,11 @@ pub mod image;
 // The operator's local endpoint declaration (ADR 0054), which configuration names on every
 // platform.
 pub mod local_endpoint;
+// The image store behind the `Driver` port: uploads by the daemon's key (ADR 0055).
+#[cfg(target_os = "linux")]
+mod image_port;
+#[cfg(all(test, target_os = "linux"))]
+mod image_view_security_tests;
 mod observation;
 // Which bytes of a bounded output stream a run keeps (design 29). Published through `confinement`,
 // which re-exports its public types.
@@ -446,6 +451,57 @@ pub struct HostConfig {
     /// helper named here, such a path that does not exist yet has no place and refuses the open,
     /// `config.exec-gate-unserved` with the cause `path-unopenable`.
     pub exec_gate: Option<PathBuf>,
+    /// The directory of the image store (ADR 0055 decision 6), named by the operator. The driver
+    /// opens it as [`image::ImageStore::open`] does and then proves a run on an image in one
+    /// throwaway sandbox; only where both hold does a start that names an image run
+    /// ([`Driver::start_exec_on_image`]). A store that does not open, or a probe that fails,
+    /// opens the driver without images and writes one `warn` line; every start that names an
+    /// image is then refused `image.archive-unserved`. [`HostConfig::minimum`] sets `None`.
+    pub image_store: Option<PathBuf>,
+}
+
+/// What a completed upload published (ADR 0055 decision 3): the digest the store observed, and
+/// what the unpack created, or `None` for both where the tree was published before and the upload
+/// reused it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageUnpacked {
+    pub digest: String,
+    pub entries: Option<u64>,
+    pub unpacked_bytes: Option<u64>,
+}
+
+/// The refusal of a start that names an image on a driver that runs nothing on one.
+fn image_unserved() -> DriverError {
+    DriverError::unserved(
+        // `image::IMAGE_ARCHIVE_UNSERVED`; the module is Linux-only and this default is not.
+        "image.archive-unserved",
+        "This driver did not prove a run on an image, so a start that names one is not started.",
+        "image",
+    )
+}
+
+/// Opens the configured image store and proves the image view in one throwaway sandbox; `None`,
+/// with one `warn` line naming why, where either fails or the confinement floor (`exec`) was not
+/// proved (ADR 0055 decisions 6 and 8).
+#[cfg(target_os = "linux")]
+fn open_images(config: &HostConfig, exec: bool) -> Option<image::ImageStore> {
+    let path = config.image_store.as_deref()?;
+    if !exec {
+        tracing::warn!("image view withheld: the confinement floor was not proved");
+        return None;
+    }
+    let store = match image::ImageStore::open(path, image::ImageLimits::default()) {
+        Ok(store) => store,
+        Err(error) => {
+            tracing::warn!(code = error.code(), %error, "image store withheld");
+            return None;
+        }
+    };
+    if !image::view::mechanism_is_provable(&config.bubblewrap) {
+        tracing::warn!("image view withheld: the throwaway image-view run did not hold");
+        return None;
+    }
+    Some(store)
 }
 
 /// The smallest `/tmp` an operator may set: one MiB (ADR 0049 decision 2).
@@ -624,6 +680,7 @@ impl HostConfig {
             writable_roots: Vec::new(),
             tmp_bytes: None,
             exec_gate: None,
+            image_store: None,
         }
     }
 
@@ -966,6 +1023,88 @@ pub trait Driver: Send + Sync {
         }
     }
 
+    /// [`Self::start_exec_with_git_roots`] on the published tree `image`, `sha256:` and 64
+    /// lower-case hex digits, of the driver's image store (ADR 0055 decision 7): the daemon
+    /// dispatches here when the start's optional `image` member names an image of the subject.
+    ///
+    /// A driver that runs nothing on an image refuses the start `image.archive-unserved` and
+    /// never starts it on its own view instead.
+    async fn start_exec_on_image(
+        &self,
+        _id: &str,
+        _workspace_root_name: &str,
+        _git_roots: &[GitRootBinding],
+        _input: &ExecStartInput,
+        _image: &str,
+    ) -> DispatchOutcome<ExecObservation> {
+        DispatchOutcome::NotDispatched(image_unserved())
+    }
+
+    /// [`Self::start_pipe_session_with_git_roots`] on the published tree `image`, as
+    /// [`Self::start_exec_on_image`].
+    async fn start_pipe_session_on_image(
+        &self,
+        _id: &str,
+        _workspace_root_name: &str,
+        _git_roots: &[GitRootBinding],
+        _input: &substrate_wire::PipeSessionStartInput,
+        _image: &str,
+    ) -> DispatchOutcome<ExecObservation> {
+        DispatchOutcome::NotDispatched(image_unserved())
+    }
+
+    /// Starts receiving one image archive under `upload`, a key the daemon chose and records
+    /// (ADR 0055 decision 2). A driver without the image store refuses `image.archive-unserved`.
+    async fn image_upload_begin(&self, _upload: &str) -> Result<(), DriverError> {
+        Err(image_unserved())
+    }
+
+    /// Appends `bytes` at `offset` to the upload `upload` and answers the bytes it received;
+    /// `image.chunk-out-of-order` (409) where `offset` is not that count.
+    async fn image_upload_append(
+        &self,
+        _upload: &str,
+        _offset: u64,
+        _bytes: &[u8],
+    ) -> Result<u64, DriverError> {
+        Err(image_unserved())
+    }
+
+    /// Ends the upload `upload`: compares the size and then the digest before anything is
+    /// parsed, unpacks and publishes the tree (ADR 0055 decisions 3 and 4). The staging bytes are
+    /// gone on every answer.
+    async fn image_upload_complete(
+        &self,
+        _upload: &str,
+        _digest: &str,
+        _size_bytes: u64,
+    ) -> Result<ImageUnpacked, DriverError> {
+        Err(image_unserved())
+    }
+
+    /// Ends the upload `upload` without completing it.
+    fn image_upload_abort(&self, _upload: &str) {}
+
+    /// Removes the published tree of `digest`: `image.in-use` (409) while a run holds it, and
+    /// nothing to do where no tree of it is published (ADR 0055 decision 6).
+    async fn image_delete(&self, _digest: &str) -> Result<(), DriverError> {
+        Err(image_unserved())
+    }
+
+    /// Whether the run `id`, started on an image, still holds its tree. The daemon asks it about
+    /// the runs of one subject, so a subject's delete is refused `image.in-use` for its own runs
+    /// alone (ADR 0055, amendment of 2026-11-28). A driver that holds no tree answers `false`.
+    fn image_run_holds(&self, _id: &str) -> bool {
+        false
+    }
+
+    /// The digests of the published trees, at most `limit`, for the daemon's sweep of the trees
+    /// no available record names (ADR 0055, amendment of 2026-11-28). A driver without the image
+    /// store publishes none.
+    async fn image_trees(&self, _limit: usize) -> Result<Vec<String>, DriverError> {
+        Ok(Vec::new())
+    }
+
     /// Writes one bounded frame to an admitted raw-pipe process.
     async fn write_pipe_session(&self, _id: &str, _bytes: &[u8]) -> Result<(), DriverError> {
         Err(DriverError::unserved(
@@ -1064,6 +1203,11 @@ pub struct HostDriver {
     /// What the open's probe proved of the executable lists (design 35 D14): host-private, never
     /// a published fact.
     exec_lists: confinement::linux::ExecListProof,
+    /// The image store, only where it opened and the open's probe proved a run on an image
+    /// (ADR 0055 decisions 6 and 8); the fact `image.archive` is published exactly then.
+    images: Option<image::ImageStore>,
+    /// The uploads the daemon's image routes have in progress.
+    image_uploads: Arc<image_port::Uploads>,
 }
 
 #[cfg(target_os = "linux")]
@@ -1188,6 +1332,7 @@ impl HostDriver {
     /// # Errors
     ///
     /// Returns a typed driver error if the workspace root or reconciliation cannot be secured.
+    #[allow(clippy::too_many_lines)] // Every root, probe and runtime of the open, in its order.
     pub fn open(config: HostConfig) -> Result<Arc<Self>, DriverError> {
         // Before anything is written: a refused configuration leaves no trace on the host.
         validate_exec_cpu_cores(
@@ -1271,6 +1416,7 @@ impl HostDriver {
         let probe::Probed {
             snapshot: capability,
             exec_lists,
+            images,
         } = probe::probe_host(&config, openat2, exec_gate.as_deref(), exec_withheld)?;
         let quotas = if capability.facts.workspace_storage_quota.is_some() {
             quota::ProjectQuotas::open(&config.workspace_root, config.project_quota_ids)?
@@ -1286,6 +1432,7 @@ impl HostDriver {
             exec_lists.subpaths,
         )?
         .proving_exec_denied_paths(exec_lists.denied_paths);
+        let processes = processes.serving_images(images.clone());
         let workspace_destroy_namespace = filesystem.root_identity()?;
         Ok(Arc::new(Self {
             config,
@@ -1296,6 +1443,8 @@ impl HostDriver {
             workspace_destroy_namespace,
             quotas,
             exec_lists,
+            images,
+            image_uploads: Arc::default(),
         }))
     }
 
@@ -1304,6 +1453,24 @@ impl HostDriver {
     /// facts it proves and its entries without their paths (design 37 §§ 5 and 8).
     pub(crate) fn exec_list_proof(&self) -> confinement::linux::ExecListProof {
         self.exec_lists.clone()
+    }
+
+    /// The image store, where it opened and the open proved a run on an image (ADR 0055
+    /// decision 8); `None` otherwise, and every start that names an image is then refused
+    /// `image.archive-unserved`. The daemon's image routes receive archives through it.
+    #[must_use]
+    pub fn images(&self) -> Option<&image::ImageStore> {
+        self.images.as_ref()
+    }
+
+    /// One of the driver's blocking slots, for an image store call that writes or walks files.
+    async fn image_blocking_permit(
+        &self,
+    ) -> Result<tokio::sync::OwnedSemaphorePermit, DriverError> {
+        Arc::clone(&self.blocking_slots)
+            .acquire_owned()
+            .await
+            .map_err(|_| DriverError::failed("host.blocking-closed", "Blocking I/O is closed."))
     }
 
     /// Resolves a validated internal workspace-root identity.
@@ -2082,6 +2249,113 @@ impl Driver for HostDriver {
             .await
     }
 
+    async fn start_exec_on_image(
+        &self,
+        id: &str,
+        workspace_root_name: &str,
+        git_roots: &[GitRootBinding],
+        input: &ExecStartInput,
+        image: &str,
+    ) -> DispatchOutcome<ExecObservation> {
+        let workspace = match self.workspace_path(workspace_root_name) {
+            Ok(value) => value,
+            Err(error) => return DispatchOutcome::NotDispatched(error),
+        };
+        self.processes
+            .start_on_image(id, &workspace, git_roots, input, image)
+            .await
+    }
+
+    async fn start_pipe_session_on_image(
+        &self,
+        id: &str,
+        workspace_root_name: &str,
+        git_roots: &[GitRootBinding],
+        input: &substrate_wire::PipeSessionStartInput,
+        image: &str,
+    ) -> DispatchOutcome<ExecObservation> {
+        let workspace = match self.workspace_path(workspace_root_name) {
+            Ok(value) => value,
+            Err(error) => return DispatchOutcome::NotDispatched(error),
+        };
+        self.processes
+            .start_pipe_on_image(id, &workspace, git_roots, input, image)
+            .await
+    }
+
+    async fn image_upload_begin(&self, upload: &str) -> Result<(), DriverError> {
+        self.image_uploads.begin(self.images.as_ref(), upload)
+    }
+
+    async fn image_upload_append(
+        &self,
+        upload: &str,
+        offset: u64,
+        bytes: &[u8],
+    ) -> Result<u64, DriverError> {
+        let permit = self.image_blocking_permit().await?;
+        let uploads = Arc::clone(&self.image_uploads);
+        let upload = upload.to_owned();
+        let bytes = bytes.to_vec();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            uploads.append(&upload, offset, &bytes)
+        })
+        .await
+        .map_err(|error| DriverError::failed("image.store-failed", error.to_string()))?
+    }
+
+    async fn image_upload_complete(
+        &self,
+        upload: &str,
+        digest: &str,
+        size_bytes: u64,
+    ) -> Result<ImageUnpacked, DriverError> {
+        let permit = self.image_blocking_permit().await?;
+        let uploads = Arc::clone(&self.image_uploads);
+        let upload = upload.to_owned();
+        let digest = digest.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            uploads.complete(&upload, &digest, size_bytes)
+        })
+        .await
+        .map_err(|error| DriverError::failed("image.store-failed", error.to_string()))?
+    }
+
+    fn image_upload_abort(&self, upload: &str) {
+        self.image_uploads.abort(upload);
+    }
+
+    async fn image_delete(&self, digest: &str) -> Result<(), DriverError> {
+        let permit = self.image_blocking_permit().await?;
+        let store = self.images.clone();
+        let digest = digest.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            image_port::delete(store.as_ref(), &digest)
+        })
+        .await
+        .map_err(|error| DriverError::failed("image.store-failed", error.to_string()))?
+    }
+
+    fn image_run_holds(&self, id: &str) -> bool {
+        self.processes.holds_image(id)
+    }
+
+    async fn image_trees(&self, limit: usize) -> Result<Vec<String>, DriverError> {
+        let Some(store) = self.images.clone() else {
+            return Ok(Vec::new());
+        };
+        let permit = self.image_blocking_permit().await?;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            store.trees(limit).map_err(image_port::driver_error)
+        })
+        .await
+        .map_err(|error| DriverError::failed("image.store-failed", error.to_string()))?
+    }
+
     async fn write_pipe_session(&self, id: &str, bytes: &[u8]) -> Result<(), DriverError> {
         HostDriver::write_pipe_session(self, id, bytes).await
     }
@@ -2350,6 +2624,7 @@ mod tests {
 
     fn swap_probe_exec_input(snapshot: &str) -> substrate_wire::ExecStartInput {
         substrate_wire::ExecStartInput {
+            image: None,
             writable_roots: Vec::new(),
             read_only_roots: Vec::new(),
             read_only_files: Vec::new(),

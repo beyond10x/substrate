@@ -11,8 +11,8 @@ mod test_unix_socket;
 mod tls;
 
 pub use app::{
-    App, Authority, CONTRACT_BUNDLE, CONTRACT_BUNDLE_SHA256, Identity, PrivateHostPaths,
-    ResultBoundMismatch, SystemAuthority, router,
+    App, Authority, CONTRACT_BUNDLE, CONTRACT_BUNDLE_SHA256, DEFAULT_IMAGE_STORE_BYTES, Identity,
+    PrivateHostPaths, ResultBoundMismatch, SystemAuthority, router,
 };
 pub use backend_ledger::{StoreBackendLedger, UNSETTLED_PAGE, operation_digest};
 pub use delegation::{ContextRefusal, DelegatedContextPolicy, TrustedKey, VerifiedContext};

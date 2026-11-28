@@ -114,6 +114,7 @@ fn text(path: &Path) -> String {
 
 fn exec_input(snapshot: &str, argv: &[&str]) -> ExecStartInput {
     ExecStartInput {
+        image: None,
         writable_roots: Vec::new(),
         read_only_roots: Vec::new(),
         read_only_files: Vec::new(),

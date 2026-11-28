@@ -5175,6 +5175,7 @@ fn an_exec_binding_a_workspace_as_a_writable_git_root_holds_it_until_terminal() 
     }
     let applied =
         |roots: Vec<substrate_wire::AppliedWritableRoot>| substrate_wire::AppliedConfinement {
+            image: None,
             requires: None,
             writable_roots: roots,
             workspace_access: substrate_wire::WorkspaceAccess::ReadWrite,
@@ -5298,6 +5299,7 @@ fn git_root_workspaces_migrate_from_the_applied_record() {
     }
     let mut bound = exec("ex_legacy", "ws_own", ExecState::Running);
     bound.resource.applied = Some(substrate_wire::AppliedConfinement {
+        image: None,
         requires: None,
         writable_roots: vec![
             substrate_wire::AppliedWritableRoot::Host {

@@ -293,6 +293,26 @@ impl ImageStore {
         Ok(self.inner.holds.lock().contains_key(hex))
     }
 
+    /// The digests of the published trees, in digest order, at most `limit`. A tree being
+    /// unpacked is not published and is not listed.
+    ///
+    /// # Errors
+    ///
+    /// [`ImageError::StoreInvalid`] where `trees/` holds more than the store lists at once;
+    /// [`ImageError::Io`] for a failed listing.
+    pub fn trees(&self, limit: usize) -> Result<Vec<String>, ImageError> {
+        let mut digests: Vec<String> = list(self.inner.trees.as_fd(), MAX_STORE_LISTING, "trees")?
+            .into_iter()
+            .filter(|(_, kind)| *kind == SFlag::S_IFDIR)
+            .filter_map(|(name, _)| name.into_string().ok())
+            .map(|name| format!("sha256:{name}"))
+            .filter(|digest| digest_hex(digest).is_ok())
+            .collect();
+        digests.sort_unstable();
+        digests.truncate(limit);
+        Ok(digests)
+    }
+
     /// Whether a tree of `digest` is published.
     ///
     /// # Errors
@@ -696,6 +716,47 @@ fn list(
             name,
             SFlag::from_bits_truncate(stat.st_mode) & SFlag::S_IFMT,
         ));
+    }
+    Ok(names)
+}
+
+/// Why [`list_names`] answered no listing.
+pub(super) enum Listing {
+    /// The directory holds more entries than the limit.
+    TooMany,
+    Failed(std::io::Error),
+}
+
+/// The names of the entries of `directory`, at most `limit`, in the order the directory lists
+/// them. A run's view reads a published tree's top level through it (`super::view`).
+pub(super) fn list_names(directory: BorrowedFd<'_>, limit: usize) -> Result<Vec<CString>, Listing> {
+    let scan = openat2_beneath(directory, c".", DIRECTORY_FLAGS, 0).map_err(Listing::Failed)?;
+    let raw = scan.into_raw_fd();
+    // SAFETY: ownership of the fresh descriptor transfers to the stream.
+    let stream = unsafe { libc::fdopendir(raw) };
+    if stream.is_null() {
+        let error = std::io::Error::last_os_error();
+        // SAFETY: fdopendir did not take the descriptor on failure.
+        drop(unsafe { OwnedFd::from_raw_fd(raw) });
+        return Err(Listing::Failed(error));
+    }
+    let stream = DirectoryStream(stream);
+    let mut names = Vec::new();
+    loop {
+        // SAFETY: the stream is live for the guard's lifetime.
+        let entry = unsafe { libc::readdir(stream.0) };
+        if entry.is_null() {
+            break;
+        }
+        // SAFETY: readdir returns a dirent whose name is NUL-terminated.
+        let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
+        if matches!(name.to_bytes(), b"." | b"..") {
+            continue;
+        }
+        if names.len() == limit {
+            return Err(Listing::TooMany);
+        }
+        names.push(name.to_owned());
     }
     Ok(names)
 }
