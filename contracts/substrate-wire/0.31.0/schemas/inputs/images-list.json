@@ -1,0 +1,10 @@
+{
+  "$id": "urn:b10x:substrate-wire:0.31.0:input:images-list",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Lists every record of the subject, in digest order.",
+  "properties": {},
+  "required": [],
+  "title": "images-list operation input",
+  "type": "object"
+}

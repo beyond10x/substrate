@@ -1,0 +1,24 @@
+{
+  "$schema": "schemas/compatibility.json",
+  "contract": "substrate-wire",
+  "development_constraints": [
+    "This development bundle is contract-execution-ready but cannot satisfy a stable dependency.",
+    "Passing the bundle gate proves bundle integrity; it does not claim producer or host-driver conformance.",
+    "No compatibility promise begins before a signed stable release."
+  ],
+  "request_policy": "closed",
+  "response_policy": "closed-route-selected-envelopes",
+  "status": "development",
+  "supported_api_majors": [
+    1,
+    2
+  ],
+  "version": "0.31.0",
+  "client_visible_changes": [
+    "0.31.0 adds six routes and preserves the 45 routes of 0.30.0 (ADR 0055). It publishes images: a root filesystem archive received in chunks inside the ordinary envelope, named by the sha256 of its bytes, unpacked once per digest, and a run started on its tree. The routes are images.create (POST /v1/images), images.chunk (POST /v1/images/{digest}/chunks), images.complete (POST /v1/images/{digest}/complete), images.delete (DELETE /v1/images/{digest}), images.get (GET /v1/images/{digest}) and images.list (GET /v1/images), all under the exec scope of a hosted listener; the four mutations are keyed.",
+    "An image record states digest, state (receiving, available), size_bytes, received_bytes, entries and unpacked_bytes once available, and created_at. A digest is sha256: and 64 lower-case hex digits (common.json image-digest). A record is the subject's and the unpacked tree the deployment's, shared by digest; a record of another subject is the same image.not-found as an absent one. The ledger row of an image operation names no resource, because a digest is over MAX_RESOURCE_ID_CHARS; the events image.created and image.deleted name the digest.",
+    "A chunk carries 1 to MAX_IMAGE_CHUNK_BYTES (1048576) bytes as base64 at offset, which must equal the bytes received. An archive is at most MAX_IMAGE_ARCHIVE_BYTES (104857600) bytes and unpacks to at most MAX_IMAGE_UNPACKED_BYTES (1073741824) bytes and MAX_IMAGE_ENTRIES (65536) entries. A subject receives at most MAX_RECEIVING_IMAGES_PER_SUBJECT (4) images at once, a receiving record is removed after IMAGE_RECEIVE_TTL_MS (900000) or a daemon restart, and the store holds at most MAX_IMAGES (64) trees.",
+    "The capability snapshot may publish image.archive, {max_archive_bytes, max_unpacked_bytes, max_entries}, only after the open proved the store directory, openat2 beneath and a throwaway run on an image. The exec start and a session start's exec gain the optional image: {digest}; the applied record echoes the digest the run mounted. A start without it serializes and hashes as on 0.30.0.",
+    "The refusals, each with a vector: image.digest-invalid (422), image.archive-unserved (501), image.chunk-out-of-order (409), image.size-mismatch (422), image.digest-mismatch (422) stating the observed digest, image.archive-invalid (422), image.entry-refused (422), image.archive-limit (429), image.limit (429), image.store-full (429), image.not-found (404), image.in-use (409), image.mount-target-absent (422), image.env-pwd-unserved (422), image.exec-lists-unserved (501) and image.view-entries-exceeded (422, more than MAX_IMAGE_VIEW_ENTRIES (256) top-level entries). The lexical rule is checked before the fact. A start's digest, fact, list and PWD refusals and every refusal of a create, a chunk and a complete before the driver is reached are recorded as refused; a refusal the driver answers is the error of the accepted operation, whose state is terminal, and a digest mismatch or a refused archive removes the record and its bytes."
+  ]
+}

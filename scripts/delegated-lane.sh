@@ -840,6 +840,11 @@ cargo test -p b10x-substrate-daemon --test processes --locked -- --nocapture --t
 # its own `executed` line, or an `ABSENT (` line where the helper is unset or the open withheld
 # a fact, and the function then reports no delegated count; so the lines are required by name
 # and no `ABSENT` line is taken.
+#
+# Images (ADR 0055): the runner starts the daemon of `runtime_clean_room_runs_on_images` with
+# `--image-store` on a private directory and puts a program `cc` links statically in the image.
+# Each delegated case prints its own `executed` line, or an `ABSENT (` line where `cc` builds no
+# static program or the open withheld `image.archive`.
 vectors_log="$(cargo test -p b10x-substrate-daemon --test runtime_vectors \
   -- --nocapture "$@" 2>&1)" || { printf '%s\n' "${vectors_log}" >&2; exit 1; }
 printf '%s\n' "${vectors_log}"
@@ -860,7 +865,14 @@ for line in \
   'runtime exec lists program unlisted: executed' \
   'runtime exec lists shape: executed' \
   'runtime exec lists git root: executed' \
-  'runtime exec lists dynamic helper: executed'; do
+  'runtime exec lists dynamic helper: executed' \
+  'runtime images fact: executed' \
+  'runtime images upload in chunks: executed' \
+  'runtime images exec reads the archive: executed' \
+  'runtime images digest mismatch leaves nothing: executed' \
+  'runtime images chunk out of order: executed' \
+  'runtime images delete while held: executed' \
+  'runtime images parent component: executed'; do
   if ! grep -qF "${line}" <<<"${vectors_log}"; then
     echo "delegated-lane: runtime_vectors did not print '${line}'" >&2
     exit 1

@@ -23,8 +23,8 @@ use tokio_rustls::TlsAcceptor;
 const RUNNER: &str = env!("CARGO_BIN_EXE_b10x-substrate-conformance");
 const SCHEMA: &str = include_str!("../schema/remote-conformance-report.v1.schema.json");
 const SERVER_NAME: &str = "substrate.test";
-const PINNED_CONTRACT: &str = "substrate-wire/0.30.0";
-const PINNED_SHA256: &str = "187ac7a7e9202a4626d29f2241e26c6151f79cb07884016d6160dc5a739db255";
+const PINNED_CONTRACT: &str = "substrate-wire/0.31.0";
+const PINNED_SHA256: &str = "34b74f7f0714ed5d2b0023d2f02a3ad9a3c137b2640f7233148e6646e6118dba";
 const PRINTF: &str = "/usr/bin/printf";
 const BOUND: Duration = Duration::from_secs(90);
 

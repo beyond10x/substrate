@@ -9,8 +9,29 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
+- Contract bundle `substrate-wire/0.31.0` (ADR 0055), which the daemon and the Rust SDK
+  advertise. It adds six routes and keeps the 45 routes of `0.30.0`. It publishes images: a root
+  filesystem received as a gzip-compressed tar in chunks, named by the sha256 of its bytes
+  (`sha256:` and 64 lower-case hex digits), unpacked once per digest and shared by every subject
+  that holds a record of it. The routes are `images.create` (`POST /v1/images`), `images.chunk`
+  (`POST /v1/images/{digest}/chunks`), `images.complete` (`POST /v1/images/{digest}/complete`),
+  `images.delete` (`DELETE /v1/images/{digest}`), `images.get` and `images.list`, under the
+  `exec` scope of a hosted listener. The optional fact `image.archive` states the store's bounds
+  (at most `MAX_IMAGE_ARCHIVE_BYTES`, 100 MiB, `MAX_IMAGE_UNPACKED_BYTES`, 1 GiB, and
+  `MAX_IMAGE_ENTRIES`, 65,536) and is published only where the open proved the store and a run on
+  an image. The exec start and a session start's exec gain the optional `image`, which the
+  applied record echoes; the run sees the image's top-level entries read-only in place of the
+  host's system paths. The events `image.created` and `image.deleted` name the digest. The
+  sixteen refusals of `IMAGE_REFUSALS` are published with a vector each. A start without the new
+  member serializes and hashes as on `0.30.0`. `cargo xtask check-bundle 0.31.0` holds each
+  bound to its wire constant and each refusal to its row (`xtask/src/bundle/images.rs`).
+- The daemon serves images with `--image-store <directory>`, which has no default and is refused
+  beside `--driver kubernetes`. Every image mutation is durable before the driver is reached and
+  replays by its operation id; a record of another subject is `image.not-found`. A receiving
+  record left by a restart, or older than `IMAGE_RECEIVE_TTL_MS` (15 minutes), is removed with
+  its bytes. The ledger schema moves to version 3, which adds the `images` table.
 - Contract bundle `substrate-wire/0.30.0` (ADR 0054), which the daemon and the Rust SDK
-  advertise. It adds no route and keeps the 45 routes of `0.29.0`. It publishes the local
+  advertised before `0.31.0`. It adds no route and keeps the 45 routes of `0.29.0`. It publishes the local
   endpoint: an aperture the operator declares whose destination is a directory of Unix sockets.
   A start selects one by name through `sandbox.aperture` or `sandbox.apertures`. The
   `exec.egress-apertures` fact lists it with destination `local:<port>`, and only after its

@@ -1,0 +1,22 @@
+{
+  "$id": "urn:b10x:substrate-wire:0.31.0:input:images-get",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Reads the subject's record of one digest.",
+  "properties": {},
+  "required": [],
+  "title": "images-get operation input",
+  "type": "object",
+  "x-b10x-refusals": [
+    {
+      "class": "refused",
+      "code": "image.digest-invalid",
+      "status": 422
+    },
+    {
+      "class": "refused",
+      "code": "image.not-found",
+      "status": 404
+    }
+  ]
+}

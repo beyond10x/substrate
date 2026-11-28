@@ -1,0 +1,52 @@
+{
+  "$id": "urn:b10x:substrate-wire:0.31.0:input:images-complete",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Completes a receiving record (ADR 0055 decisions 3 and 4): the received size and the digest are compared before anything is parsed, then the archive is unpacked and the record answers available. A digest mismatch or a refused archive removes the record and its bytes.",
+  "properties": {},
+  "required": [],
+  "title": "images-complete operation input",
+  "type": "object",
+  "x-b10x-refusals": [
+    {
+      "class": "refused",
+      "code": "image.digest-invalid",
+      "status": 422
+    },
+    {
+      "class": "unserved",
+      "code": "image.archive-unserved",
+      "status": 501
+    },
+    {
+      "class": "refused",
+      "code": "image.not-found",
+      "status": 404
+    },
+    {
+      "class": "refused",
+      "code": "image.size-mismatch",
+      "status": 422
+    },
+    {
+      "class": "refused",
+      "code": "image.digest-mismatch",
+      "status": 422
+    },
+    {
+      "class": "refused",
+      "code": "image.archive-invalid",
+      "status": 422
+    },
+    {
+      "class": "refused",
+      "code": "image.entry-refused",
+      "status": 422
+    },
+    {
+      "class": "exhausted",
+      "code": "image.archive-limit",
+      "status": 429
+    }
+  ]
+}
