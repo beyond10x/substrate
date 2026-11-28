@@ -229,25 +229,114 @@ fn program(directory: &Path) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-/// `PROGRAM` built with `musl-gcc` as a stripped static program, small enough for a capsule
-/// (`MAX_EXECUTION_CAPSULE_FILE_BYTES`), or the reason it is not.
+/// The capsule's program: `PROGRAM`'s `cat` and `create` verbs with the same lines, written
+/// against the kernel alone. A static program of glibc is about 770 KB, over a capsule file
+/// (`MAX_EXECUTION_CAPSULE_FILE_BYTES`, 256 KiB), so this one links no C library and makes its
+/// system calls itself, on `x86_64` and `aarch64`.
+const SMALL_PROGRAM: &str = r#"
+#if defined(__x86_64__)
+__asm__(".text\n.global _start\n_start:\n xor %rbp, %rbp\n mov %rsp, %rdi\n"
+        " and $-16, %rsp\n call begin\n hlt\n");
+enum { OPENAT = 257, READ = 0, WRITE = 1, CLOSE = 3, EXIT = 231 };
+static long call(long n, long a, long b, long c, long d) {
+    register long r10 __asm__("r10") = d;
+    long r;
+    __asm__ volatile("syscall" : "=a"(r) : "a"(n), "D"(a), "S"(b), "d"(c), "r"(r10)
+                     : "rcx", "r11", "memory");
+    return r;
+}
+#elif defined(__aarch64__)
+__asm__(".text\n.global _start\n_start:\n mov x29, #0\n mov x30, #0\n mov x0, sp\n bl begin\n");
+enum { OPENAT = 56, READ = 63, WRITE = 64, CLOSE = 57, EXIT = 94 };
+static long call(long n, long a, long b, long c, long d) {
+    register long x8 __asm__("x8") = n;
+    register long x0 __asm__("x0") = a;
+    register long x1 __asm__("x1") = b;
+    register long x2 __asm__("x2") = c;
+    register long x3 __asm__("x3") = d;
+    __asm__ volatile("svc 0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2), "r"(x3) : "memory");
+    return x0;
+}
+#else
+#error "no system call stub for this machine"
+#endif
+
+static long length(const char *text) { long n = 0; while (text[n]) n++; return n; }
+static int same(const char *a, const char *b) {
+    while (*a && *a == *b) { a++; b++; }
+    return *a == *b;
+}
+static void put(const char *text) { call(WRITE, 1, (long)text, length(text), 0); }
+static void number(long value) {
+    char digits[24];
+    int at = sizeof digits;
+    unsigned long rest = value < 0 ? (unsigned long)-value : (unsigned long)value;
+    digits[--at] = 0;
+    do { digits[--at] = (char)('0' + rest % 10); rest /= 10; } while (rest);
+    if (value < 0) digits[--at] = '-';
+    put(digits + at);
+}
+static __attribute__((noreturn)) void leave(long status) {
+    for (;;) call(EXIT, status, 0, 0, 0);
+}
+
+__attribute__((noreturn, used)) void begin(long *stack) {
+    long argc = stack[0];
+    char **argv = (char **)(stack + 1);
+    if (argc == 3 && same(argv[1], "cat")) {
+        long fd = call(OPENAT, -100, (long)argv[2], 0, 0);
+        if (fd < 0) { put("open errno="); number(-fd); put("\n"); leave(3); }
+        char buffer[4096];
+        long n;
+        while ((n = call(READ, fd, (long)buffer, sizeof buffer, 0)) > 0)
+            call(WRITE, 1, (long)buffer, n, 0);
+        leave(0);
+    }
+    if (argc == 3 && same(argv[1], "create")) {
+        long fd = call(OPENAT, -100, (long)argv[2], 01 | 0100 | 01000, 0644);
+        if (fd >= 0) { call(WRITE, fd, (long)"written\n", 8, 0); call(CLOSE, fd, 0, 0, 0); }
+        put("create "); put(argv[2]);
+        put(" rc="); number(fd < 0 ? -1 : 0);
+        put(" errno="); number(fd < 0 ? -fd : 0);
+        put("\n");
+        leave(0);
+    }
+    leave(2);
+}
+"#;
+
+/// `SMALL_PROGRAM` built with the host's `cc` as a stripped static program without a C library,
+/// small enough for a capsule (`MAX_EXECUTION_CAPSULE_FILE_BYTES`), or the reason it is not.
 fn small_program(directory: &Path) -> Result<Vec<u8>, String> {
     let source = directory.join("review-small.c");
     let built = directory.join("review-small");
-    std::fs::write(&source, PROGRAM).expect("the source");
-    let output = std::process::Command::new("musl-gcc")
-        .args(["-static", "-Os", "-s", "-o"])
+    std::fs::write(&source, SMALL_PROGRAM).expect("the source");
+    let output = std::process::Command::new("cc")
+        .args([
+            "-static",
+            "-no-pie",
+            "-nostdlib",
+            "-ffreestanding",
+            "-fno-builtin",
+            "-fno-stack-protector",
+            "-Os",
+            "-s",
+            "-o",
+        ])
         .arg(&built)
         .arg(&source)
         .output()
-        .map_err(|error| format!("no musl-gcc: {error}"))?;
+        .map_err(|error| format!("no C compiler named cc: {error}"))?;
     if !output.status.success() {
         return Err(format!(
-            "musl-gcc built no static program: {}",
+            "cc built no static program without a C library: {}",
             String::from_utf8_lossy(&output.stderr).trim()
         ));
     }
     let bytes = std::fs::read(&built).expect("the program");
+    if substrate_exec_gate::elf_linkage(&bytes) != substrate_exec_gate::Linkage::Static {
+        return Err("cc -static -nostdlib built a program with a PT_INTERP".to_owned());
+    }
     if bytes.len() as u64 > substrate_wire::MAX_EXECUTION_CAPSULE_FILE_BYTES {
         return Err(format!(
             "the program is {} bytes, over a capsule file",
