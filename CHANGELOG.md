@@ -55,6 +55,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   (`xtask/src/bundle/local_endpoints.rs`). The checks of design 37's executable lists now bind
   `0.29.0` and every later bundle.
 
+### Changed
+
+- The daemon's Unix socket path names a socket that already listens and is mode `0600`: the
+  socket is bound, listening and restricted at a staging name in the same directory and then
+  renamed onto the path, so a client finds no path or one that accepts a connection. The test
+  helpers that start a daemon take a connection that the socket accepts as its readiness, never
+  the path's existence (`readiness::unix_socket_accepts` in `test-support/readiness.rs`).
+
 ## [0.29.0] — 2026-11-26
 
 ### Added

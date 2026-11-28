@@ -710,7 +710,7 @@ impl Daemon {
         Self::spawn(command, socket, root.join("workspaces")).await
     }
 
-    /// Starts `command` and waits for its socket.
+    /// Starts `command` and waits until its socket accepts a connection.
     async fn spawn(
         command: Vec<String>,
         socket: unix_socket::SocketPath,
@@ -732,7 +732,7 @@ impl Daemon {
             captured
         });
         let deadline = Instant::now() + readiness::DAEMON_READINESS;
-        while !socket.exists() {
+        while !readiness::unix_socket_accepts(&socket).await {
             if let Some(status) = child.try_wait().expect("daemon status") {
                 let error = (&mut stderr).await.unwrap_or_default();
                 panic!("substrate-daemon exited before readiness ({status}): {error}");
@@ -744,7 +744,8 @@ impl Daemon {
                     .map(Result::unwrap_or_default)
                     .unwrap_or_default();
                 panic!(
-                    "substrate-daemon did not create its Unix socket within {:?}: {error}",
+                    "substrate-daemon did not accept a connection on its Unix socket within \
+                     {:?}: {error}",
                     readiness::DAEMON_READINESS
                 );
             }
@@ -9067,6 +9068,48 @@ async fn runtime_clean_room_holds_runs_to_executable_lists() {
     daemon.close().await;
     drop(source);
     EXEC_LIST_CASES.assert_passed(PART, passed, true);
+}
+
+/// A started daemon is one whose socket accepts a connection, never one whose socket path exists.
+/// A path that refuses (here a socket file whose listener is closed) is not readiness, and a
+/// process that exits while its path refuses is reported as an exit before readiness with its own
+/// stderr. A stand-in shell plays the daemon. Not a runtime vector: no request is answered.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_socket_path_that_refuses_a_connection_is_not_a_started_daemon() {
+    let root = TempDir::with_prefix("substrate-refusing-socket-").expect("case directory");
+    let socket = unix_socket::socket_path(root.path(), "substrate.sock");
+    drop(std::os::unix::net::UnixListener::bind(&*socket).expect("bind the socket"));
+    assert!(socket.exists(), "the closed socket leaves its path");
+    assert!(
+        !readiness::unix_socket_accepts(&socket).await,
+        "a path whose listener is closed refuses"
+    );
+
+    let command = ["/bin/sh", "-c", "echo stand-in-marker >&2; exit 3"]
+        .map(str::to_owned)
+        .to_vec();
+    let started = tokio::spawn(Daemon::spawn(command, socket, root.path().join("ws"))).await;
+    let Err(panicked) = started else {
+        panic!("a process behind a refusing socket path was taken for a started daemon");
+    };
+    let payload = panicked.into_panic();
+    let message = payload
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| payload.downcast_ref::<&str>().copied())
+        .expect("a panic message");
+    assert!(
+        message.starts_with("substrate-daemon exited before readiness")
+            && message.contains("stand-in-marker"),
+        "{message}"
+    );
+
+    let listening = unix_socket::socket_path(root.path(), "listening.sock");
+    let _listener = std::os::unix::net::UnixListener::bind(&*listening).expect("bind the socket");
+    assert!(
+        readiness::unix_socket_accepts(&listening).await,
+        "a listening socket accepts"
+    );
 }
 
 /// Design 37 § 7: a daemon told to serve the lists with a helper the driver refuses does not
