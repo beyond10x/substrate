@@ -46,7 +46,7 @@
           "address": "digest",
           "class": "exhausted",
           "code": "image.store-full",
-          "message": "The image store already holds the most trees it may hold.",
+          "message": "The image store has no room for this image within its bounds.",
           "retriable": false,
           "operation": "01JADR0055IMAGECREATE06"
         },
@@ -140,7 +140,7 @@
       "kind": "image-store",
       "name": "store",
       "state": {
-        "trees": 64
+        "records": 64
       }
     }
   ]

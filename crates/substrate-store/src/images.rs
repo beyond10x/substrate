@@ -27,16 +27,29 @@ pub struct StaleImage {
     pub upload: Option<String>,
 }
 
-/// What a create must know about the records beside its own before it accepts (ADR 0055
-/// decision 6).
+/// What a create or a complete is admitted against (ADR 0055 decision 6 and its amendment of
+/// 2026-11-28). Every record is charged on its own, whether or not another record names the same
+/// digest: a `receiving` record its declared `size_bytes`, an `available` one the unpacked bytes
+/// the unpacker counted. So the subject's figures depend on its own records alone, and the
+/// deployment's on the count and the charge of every record, never on which digests they share.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ImageCounts {
+pub struct ImageUsage {
     /// The subject's `receiving` records.
-    pub receiving: u64,
-    /// The distinct digests of every deployment record, this digest left out: the trees the store
-    /// holds or is receiving.
-    pub other_digests: u64,
+    pub subject_receiving: u64,
+    /// The subject's records, both states.
+    pub subject_records: u64,
+    /// The bytes charged to the subject's records.
+    pub subject_bytes: u64,
+    /// The deployment's records, of every subject.
+    pub deployment_records: u64,
+    /// The bytes charged to the deployment's records.
+    pub deployment_bytes: u64,
 }
+
+/// The bytes one record is charged: its declared size while `receiving`, its unpacked bytes once
+/// `available` (its declared size where the record states none).
+const CHARGE: &str = "CASE state WHEN 'available' THEN COALESCE(unpacked_bytes, size_bytes) \
+                      ELSE size_bytes END";
 
 pub(crate) fn migrate_images(connection: &Connection) -> Result<(), StoreError> {
     connection.execute_batch(
@@ -171,23 +184,45 @@ impl Store {
             .collect()
     }
 
-    /// The counts a create of `digest` by the subject is admitted against.
-    pub fn image_counts(&self, scope: &Scope, digest: &str) -> Result<ImageCounts, StoreError> {
+    /// What a create or a complete of `digest` by the subject is admitted against: every record
+    /// of the deployment but the subject's own record of `digest`, which the caller charges as it
+    /// would stand after the operation.
+    pub fn image_usage(&self, scope: &Scope, digest: &str) -> Result<ImageUsage, StoreError> {
         let connection = self.connection.lock();
-        let receiving: i64 = connection.query_row(
-            "SELECT COUNT(*) FROM images
-             WHERE deployment = ?1 AND subject = ?2 AND state = 'receiving'",
-            params![scope.deployment, scope.subject],
-            |row| row.get(0),
+        let (
+            subject_receiving,
+            subject_records,
+            subject_bytes,
+            deployment_records,
+            deployment_bytes,
+        ): (i64, i64, i64, i64, i64) = connection.query_row(
+            &format!(
+                "SELECT
+                     COALESCE(SUM(subject = ?2 AND state = 'receiving'), 0),
+                     COALESCE(SUM(subject = ?2), 0),
+                     COALESCE(SUM(CASE WHEN subject = ?2 THEN {CHARGE} ELSE 0 END), 0),
+                     COUNT(*),
+                     COALESCE(SUM({CHARGE}), 0)
+                 FROM images
+                 WHERE deployment = ?1 AND NOT (subject = ?2 AND digest = ?3)"
+            ),
+            params![scope.deployment, scope.subject, digest],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
         )?;
-        let other_digests: i64 = connection.query_row(
-            "SELECT COUNT(DISTINCT digest) FROM images WHERE deployment = ?1 AND digest <> ?2",
-            params![scope.deployment, digest],
-            |row| row.get(0),
-        )?;
-        Ok(ImageCounts {
-            receiving: to_u64(receiving)?,
-            other_digests: to_u64(other_digests)?,
+        Ok(ImageUsage {
+            subject_receiving: to_u64(subject_receiving)?,
+            subject_records: to_u64(subject_records)?,
+            subject_bytes: to_u64(subject_bytes)?,
+            deployment_records: to_u64(deployment_records)?,
+            deployment_bytes: to_u64(deployment_bytes)?,
         })
     }
 
@@ -213,17 +248,18 @@ impl Store {
             .transpose()
     }
 
-    /// Whether a record of another subject names `digest`: its tree stays when this subject's
-    /// record goes.
-    pub fn image_recorded_elsewhere(
+    /// Whether an `available` record of the deployment, of any subject, names `digest`. Only an
+    /// available record names a tree: a `receiving` one has received no tree, and keeps none.
+    pub fn image_available_anywhere(
         &self,
-        scope: &Scope,
+        deployment: &str,
         digest: &str,
     ) -> Result<bool, StoreError> {
         let connection = self.connection.lock();
         let count: i64 = connection.query_row(
-            "SELECT COUNT(*) FROM images WHERE deployment = ?1 AND digest = ?2 AND subject <> ?3",
-            params![scope.deployment, digest, scope.subject],
+            "SELECT COUNT(*) FROM images
+             WHERE deployment = ?1 AND digest = ?2 AND state = 'available'",
+            params![deployment, digest],
             |row| row.get(0),
         )?;
         Ok(count > 0)

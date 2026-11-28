@@ -2502,6 +2502,13 @@ impl ProcessRuntime {
             .ok()
     }
 
+    /// Whether exec `id` still holds the tree of the image it runs on: `false` for an exec not
+    /// tracked, one started on no image, and one whose run released its tree.
+    pub(crate) fn holds_image(&self, id: &str) -> bool {
+        let tracked = self.executions.lock().get(id).cloned();
+        tracked.is_some_and(|execution| execution.image.lock().is_some())
+    }
+
     fn execution(&self, id: &str) -> Result<Arc<Execution>, DriverError> {
         self.executions
             .lock()

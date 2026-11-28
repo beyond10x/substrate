@@ -1091,6 +1091,20 @@ pub trait Driver: Send + Sync {
         Err(image_unserved())
     }
 
+    /// Whether the run `id`, started on an image, still holds its tree. The daemon asks it about
+    /// the runs of one subject, so a subject's delete is refused `image.in-use` for its own runs
+    /// alone (ADR 0055, amendment of 2026-11-28). A driver that holds no tree answers `false`.
+    fn image_run_holds(&self, _id: &str) -> bool {
+        false
+    }
+
+    /// The digests of the published trees, at most `limit`, for the daemon's sweep of the trees
+    /// no available record names (ADR 0055, amendment of 2026-11-28). A driver without the image
+    /// store publishes none.
+    async fn image_trees(&self, _limit: usize) -> Result<Vec<String>, DriverError> {
+        Ok(Vec::new())
+    }
+
     /// Writes one bounded frame to an admitted raw-pipe process.
     async fn write_pipe_session(&self, _id: &str, _bytes: &[u8]) -> Result<(), DriverError> {
         Err(DriverError::unserved(
@@ -2320,6 +2334,23 @@ impl Driver for HostDriver {
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
             image_port::delete(store.as_ref(), &digest)
+        })
+        .await
+        .map_err(|error| DriverError::failed("image.store-failed", error.to_string()))?
+    }
+
+    fn image_run_holds(&self, id: &str) -> bool {
+        self.processes.holds_image(id)
+    }
+
+    async fn image_trees(&self, limit: usize) -> Result<Vec<String>, DriverError> {
+        let Some(store) = self.images.clone() else {
+            return Ok(Vec::new());
+        };
+        let permit = self.image_blocking_permit().await?;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            store.trees(limit).map_err(image_port::driver_error)
         })
         .await
         .map_err(|error| DriverError::failed("image.store-failed", error.to_string()))?

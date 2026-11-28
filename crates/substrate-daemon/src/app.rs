@@ -38,6 +38,7 @@ pub(crate) use self::health::{
     Admission, ConnectionGauge, Listener, MaintenanceTask, Operations, RequestMetrics,
     StartupFacts, Telemetry, is_capability_fact_name, record_request,
 };
+pub use self::images::DEFAULT_IMAGE_STORE_BYTES;
 pub use self::private_paths::PrivateHostPaths;
 pub use self::routes::router;
 pub(crate) use self::routes::{development_router, hosted_router};

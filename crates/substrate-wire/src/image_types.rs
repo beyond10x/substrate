@@ -121,9 +121,8 @@ pub struct ImageAbsence {
     pub observed_at: DateTime<Utc>,
 }
 
-/// The result of `images.list`: every record of the subject, in digest order. At most
-/// [`crate::MAX_IMAGES`] available records and [`crate::MAX_RECEIVING_IMAGES_PER_SUBJECT`]
-/// receiving ones exist, so the list is not paged.
+/// The result of `images.list`: every record of the subject, in digest order. A subject holds at
+/// most [`crate::MAX_IMAGE_RECORDS_PER_SUBJECT`] records, so the list is not paged.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ImageList {
@@ -208,7 +207,7 @@ pub const IMAGE_REFUSALS: [ImageRefusal; 16] = [
         code: IMAGE_STORE_FULL,
         status: 429,
         class: ErrorClass::Exhausted,
-        message: Some("The image store already holds the most trees it may hold."),
+        message: Some("The image store has no room for this image within its bounds."),
     },
     ImageRefusal {
         code: IMAGE_NOT_FOUND,

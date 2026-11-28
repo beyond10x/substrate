@@ -253,10 +253,10 @@
   },
   "files": [
     {
-      "byte_length": 3625,
+      "byte_length": 3974,
       "media_type": "application/json",
       "path": "compatibility.json",
-      "sha256": "1d51679f1307115cac25748bca3de36853a5826d3d942a9b50c825e1c61dfacd"
+      "sha256": "ba0633184b3d2dd738f2a2baca41acabecd5ba978514a1fd0a199796b70f56c7"
     },
     {
       "byte_length": 81766,
@@ -751,10 +751,10 @@
       "sha256": "247cde745b98dd5d224f74a96d3bade5ead38297eb118570315b6cc023e39ed9"
     },
     {
-      "byte_length": 1356,
+      "byte_length": 1451,
       "media_type": "application/json",
       "path": "schemas/inputs/images-complete.json",
-      "sha256": "449da95960d5566b10f8f86955eeffb9303eb01ba4975854fffb747ebf54b343"
+      "sha256": "06a6ab9f0230516bc46f423a0aa283f3a544bcd4f77e5b3e80d7616f6d6c0019"
     },
     {
       "byte_length": 1334,
@@ -1375,10 +1375,10 @@
       "sha256": "a4e8597cb4d584bdc5e6ee07faefa7bd89599b2a8b884702675417a74effe7be"
     },
     {
-      "byte_length": 215165,
+      "byte_length": 215172,
       "media_type": "application/json",
       "path": "schemas/vector.json",
-      "sha256": "a642d64876f58916cf496514400b67a35faad60e40f3748addf01630c4f97460"
+      "sha256": "1acec4b219a384bdb6fdd766486895a1d85a7c69541d3bcd760107450460020c"
     },
     {
       "byte_length": 986,
@@ -2167,10 +2167,10 @@
       "sha256": "2c29f2d0e452a15f68ac9420028f5cd95895e40afb7f76fa6421652271657c66"
     },
     {
-      "byte_length": 4048,
+      "byte_length": 4054,
       "media_type": "application/json",
       "path": "vectors/http/image-create-in-a-full-store-is-exhausted.json",
-      "sha256": "f3821556b0a1e8068c7db2e9e3ac304a8b73bf8c3f66ba3a5266b0c3a107aa17"
+      "sha256": "e88b46ba199287690686823c6ba3f3c9a1864387ab7cffbcc92a04f85624df0f"
     },
     {
       "byte_length": 3962,

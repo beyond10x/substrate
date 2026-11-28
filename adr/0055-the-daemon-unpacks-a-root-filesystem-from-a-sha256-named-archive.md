@@ -234,3 +234,48 @@ needs the tree on the host, made by something that does not trust the archive.
   fails); that `linkat` works on descriptors on the target kernels (I8); that root file systems
   exported by common tools stay inside the pax and GNU extensions of decision 4 (I15); and whether
   the advisory and package checks accept the two dependencies (I2).
+
+## Amendment, 2026-11-28
+
+Decider: the operator's session, 2026-11-28, on the security review of the first implementation
+of decisions 1 to 8. Decision 6 is amended; bundle `0.31.0` publishes the result. Nothing here
+changes a released bundle.
+
+1. **Holds per subject, in the daemon's memory.** There is no `image_holds` table. Before an exec
+   or a session start on an image reaches the driver, the daemon records the run with its subject
+   and digest; the driver answers whether that run still holds its tree
+   (`Driver::image_run_holds`). A restart ends every run, so nothing of it is persisted. A
+   subject's delete is `image.in-use` (409, the error of the accepted operation, whose state is
+   `terminal`) only when one of that subject's own runs holds the tree; otherwise the record goes.
+   Another subject's records and runs never change the answer a subject gets. The workload rule of
+   decision 6 is ADR 0056's and is not changed here.
+2. **Only an `available` record names a tree, and the daemon sweeps the rest.** The tree goes when
+   no available record names it and no run holds it. Where a run of any subject holds it, the
+   removal waits for the maintenance round after the run released the tree. The sweep runs when the
+   daemon starts, before it serves, and in every maintenance round: it removes every published tree
+   that no available record names and no run holds, at most 16 a round. A crash between a tree's
+   publication and its record's write is reclaimed the same way, and a complete of such a digest
+   removes the tree first, so its unpack counts what it creates. `MAX_IMAGES` bounds the records
+   and so the trees an available record names; beside them only trees a run holds remain.
+3. **The store's bounds, and how a record is charged.** `MAX_IMAGES` (64) counts the records of the
+   deployment and the new `MAX_IMAGE_RECORDS_PER_SUBJECT` (16) those of one subject, `receiving`
+   and `available` together. `--image-store-bytes` defaults to 16 GiB (17,179,869,184 bytes), and
+   one subject's share is a quarter of it. Every record is charged on its own, whether or not
+   another record names the same tree: its declared `size_bytes` while it is `receiving`, so
+   staging counts while it receives, and the unpacked bytes the unpacker counted once it is
+   `available`. A create is admitted against the subject's records and share and the
+   deployment's records and bytes; a complete is admitted again with its unpacked bytes, and a
+   refused complete removes the record and its bytes. Beyond any bound the answer is
+   `image.store-full` (429) with the fixed message "The image store has no room for this image
+   within its bounds.", which names no other subject. So the answer depends on the subject's own
+   records and on the count and charge of the deployment's records, never on whether another
+   subject records or runs the digest.
+4. **Accepted: the timing of a complete on a digest whose tree exists.** Such a complete skips the
+   unpack, so its duration can tell a subject that a tree of the digest exists. Its answer and its
+   record do not: the counts of a reused tree are read from another available record, or from what
+   the daemon kept of a tree a run holds past its last record.
+5. **`received_bytes`.** The record states the bytes its chunks delivered, so a client resumes at
+   that offset; once `available` it equals `size_bytes`.
+6. **No ledger resource on an image row.** A digest is 71 bytes, over the `MAX_RESOURCE_ID_CHARS`
+   (32) the ledger's terminal headroom counts a resource at, so the ledger row of an image
+   operation names no resource. The events `image.created` and `image.deleted` name the digest.

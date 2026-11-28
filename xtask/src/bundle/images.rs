@@ -248,6 +248,10 @@ pub(super) fn check_introduction(released: &Tree, failures: &mut Vec<String>) {
         ),
         format!("IMAGE_RECEIVE_TTL_MS ({})", wire::IMAGE_RECEIVE_TTL_MS),
         format!("MAX_IMAGES ({})", wire::MAX_IMAGES),
+        format!(
+            "MAX_IMAGE_RECORDS_PER_SUBJECT ({})",
+            wire::MAX_IMAGE_RECORDS_PER_SUBJECT
+        ),
         format!("MAX_IMAGE_VIEW_ENTRIES ({})", wire::MAX_IMAGE_VIEW_ENTRIES),
         wire::IMAGE_ARCHIVE_FACT.to_owned(),
     ];

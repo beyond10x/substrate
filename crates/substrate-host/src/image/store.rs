@@ -293,6 +293,26 @@ impl ImageStore {
         Ok(self.inner.holds.lock().contains_key(hex))
     }
 
+    /// The digests of the published trees, in digest order, at most `limit`. A tree being
+    /// unpacked is not published and is not listed.
+    ///
+    /// # Errors
+    ///
+    /// [`ImageError::StoreInvalid`] where `trees/` holds more than the store lists at once;
+    /// [`ImageError::Io`] for a failed listing.
+    pub fn trees(&self, limit: usize) -> Result<Vec<String>, ImageError> {
+        let mut digests: Vec<String> = list(self.inner.trees.as_fd(), MAX_STORE_LISTING, "trees")?
+            .into_iter()
+            .filter(|(_, kind)| *kind == SFlag::S_IFDIR)
+            .filter_map(|(name, _)| name.into_string().ok())
+            .map(|name| format!("sha256:{name}"))
+            .filter(|digest| digest_hex(digest).is_ok())
+            .collect();
+        digests.sort_unstable();
+        digests.truncate(limit);
+        Ok(digests)
+    }
+
     /// Whether a tree of `digest` is published.
     ///
     /// # Errors

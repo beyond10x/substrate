@@ -2102,6 +2102,7 @@ mod review_replay_grant_cases;
 
 mod exec_lists;
 
+mod image_trees;
 mod images;
 
 mod images_security_review;
@@ -2130,12 +2131,14 @@ mod snapshot_driver {
     struct SnapshotDriver(CapabilitySnapshot, Option<Arc<ImageMemory>>);
 
     /// What an image driver of the tests holds: each upload's bytes by key, the published
-    /// digests, the digests a run holds, and the digests a start was dispatched on.
+    /// digests, the digests a run holds, the runs that hold a tree, and the digests a start was
+    /// dispatched on.
     #[derive(Default)]
     pub(in crate::app::tests) struct ImageMemory {
         pub(in crate::app::tests) uploads: Mutex<HashMap<String, Vec<u8>>>,
         pub(in crate::app::tests) trees: Mutex<BTreeSet<String>>,
         pub(in crate::app::tests) held: Mutex<BTreeSet<String>>,
+        pub(in crate::app::tests) running: Mutex<BTreeSet<String>>,
         pub(in crate::app::tests) dispatched: Mutex<Vec<String>>,
     }
 
@@ -2273,6 +2276,20 @@ mod snapshot_driver {
             }
             memory.trees.lock().remove(digest);
             Ok(())
+        }
+
+        fn image_run_holds(&self, id: &str) -> bool {
+            memory_of(self).is_ok_and(|memory| memory.running.lock().contains(id))
+        }
+
+        async fn image_trees(&self, limit: usize) -> Result<Vec<String>, DriverError> {
+            Ok(memory_of(self)?
+                .trees
+                .lock()
+                .iter()
+                .take(limit)
+                .cloned()
+                .collect())
         }
 
         async fn start_exec_on_image(

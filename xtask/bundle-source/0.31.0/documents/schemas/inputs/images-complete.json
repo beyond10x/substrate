@@ -47,6 +47,11 @@
       "class": "exhausted",
       "code": "image.archive-limit",
       "status": 429
+    },
+    {
+      "class": "exhausted",
+      "code": "image.store-full",
+      "status": 429
     }
   ]
 }

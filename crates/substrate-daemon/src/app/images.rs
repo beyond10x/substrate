@@ -16,6 +16,7 @@
 //! driver's upload while it is `receiving`. Image mutations of one digest are serialized by a lock
 //! stripe of the deployment, because the tree is the deployment's and shared by digest.
 
+use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash as _, Hasher as _};
 use std::sync::Arc;
@@ -26,7 +27,8 @@ use axum::extract::{Path, RawQuery, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use base64::Engine as _;
-use substrate_store::{ImageRecord, Scope};
+use parking_lot::Mutex as ParkingMutex;
+use substrate_store::{ImageRecord, ImageUsage, Scope};
 use substrate_wire::{
     EmptyInput, Image, ImageAbsence, ImageChunkInput, ImageCreateInput, ImageList, ImageState,
     Success,
@@ -84,9 +86,110 @@ impl ImageLocks {
     }
 }
 
+/// The bytes of unpacked data the store holds when `--image-store-bytes` names no other figure
+/// (ADR 0055 decision 6, amendment of 2026-11-28).
+pub const DEFAULT_IMAGE_STORE_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+
+/// One subject's share of the store's bytes is this part of them: four subjects of
+/// `MAX_IMAGE_RECORDS_PER_SUBJECT` records fill `MAX_IMAGES`, and four shares fill the bytes.
+const IMAGE_STORE_SHARES: u64 = 4;
+
+/// The trees one maintenance round removes that no available record names.
+const ORPHAN_TREE_BATCH: usize = 16;
+
+/// The most published trees one sweep lists.
+const TREE_LISTING: usize = 4_096;
+
+/// What this daemon process knows of the trees beside the records: which runs of which subject
+/// were started on each digest, and what the unpack of a tree counted while the tree outlives
+/// its last available record. Both live in memory: a restart ends every run, and the store's
+/// open sweep removes every tree no available record names (ADR 0055, amendment of 2026-11-28).
+#[derive(Default)]
+pub(crate) struct ImageTrees {
+    /// Digest to the subject and exec id of each run started on it.
+    runs: ParkingMutex<HashMap<String, Vec<(String, String)>>>,
+    /// Digest to the entries and unpacked bytes of a tree whose removal a run deferred.
+    counts: ParkingMutex<HashMap<String, (u64, u64)>>,
+}
+
+impl ImageTrees {
+    /// Records that `subject` starts the run `run` on `digest`, before the driver is reached: a
+    /// run that never holds the tree is dropped the next time the subject's runs are asked.
+    pub(crate) fn begin_run(&self, subject: &str, digest: &str, run: &str) {
+        self.runs
+            .lock()
+            .entry(digest.to_owned())
+            .or_default()
+            .push((subject.to_owned(), run.to_owned()));
+    }
+
+    /// Whether a run of `subject` still holds the tree of `digest`. Only that subject's runs
+    /// are asked; the runs of the digest that hold no tree any more are dropped.
+    fn subject_holds(
+        &self,
+        driver: &dyn substrate_host::Driver,
+        subject: &str,
+        digest: &str,
+    ) -> bool {
+        let mut runs = self.runs.lock();
+        let Some(entries) = runs.get_mut(digest) else {
+            return false;
+        };
+        entries.retain(|(_, run)| driver.image_run_holds(run));
+        let held = entries.iter().any(|(owner, _)| owner == subject);
+        if entries.is_empty() {
+            runs.remove(digest);
+        }
+        held
+    }
+
+    /// Drops every run that holds no tree any more.
+    fn prune(&self, driver: &dyn substrate_host::Driver) {
+        self.runs.lock().retain(|_, entries| {
+            entries.retain(|(_, run)| driver.image_run_holds(run));
+            !entries.is_empty()
+        });
+    }
+
+    fn deferred_counts(&self, digest: &str) -> Option<(u64, u64)> {
+        self.counts.lock().get(digest).copied()
+    }
+}
+
 /// The `image.archive` fact of the snapshot this request reads, if the driver proved the store.
 fn archive_fact(app: &App) -> Option<substrate_wire::ImageArchiveFacts> {
     app.driver.machine().facts.image_archive
+}
+
+/// Whether the store has room for one record of the subject charged `charge` bytes beside the
+/// records `usage` counts: the subject's records and share, the deployment's records and bytes.
+/// Nothing of it depends on which digests other records name.
+fn has_room(app: &App, usage: &ImageUsage, charge: u64) -> bool {
+    let share = app.image_store_bytes / IMAGE_STORE_SHARES;
+    usage.subject_records < substrate_wire::MAX_IMAGE_RECORDS_PER_SUBJECT
+        && usage.deployment_records < substrate_wire::MAX_IMAGES
+        && usage.subject_bytes.saturating_add(charge) <= share
+        && usage.deployment_bytes.saturating_add(charge) <= app.image_store_bytes
+}
+
+/// The refusal `code` the daemon itself answers for an accepted operation, as the error that
+/// operation completes with: its row's status class and fixed message, at `address`.
+fn row_error(code: &'static str, address: &str) -> substrate_host::DriverError {
+    let row = substrate_wire::image_refusal(code).expect("the wire crate publishes the row");
+    let class = match row.class {
+        substrate_wire::ErrorClass::Conflict => substrate_host::DriverErrorClass::Conflict,
+        substrate_wire::ErrorClass::Exhausted => substrate_host::DriverErrorClass::Exhausted,
+        substrate_wire::ErrorClass::Unserved => substrate_host::DriverErrorClass::Unserved,
+        substrate_wire::ErrorClass::Failed => substrate_host::DriverErrorClass::Failed,
+        substrate_wire::ErrorClass::Refused => substrate_host::DriverErrorClass::Refused,
+    };
+    substrate_host::DriverError {
+        class,
+        code: row.code,
+        message: row.message.unwrap_or(row.code).to_owned(),
+        address: Some(address.to_owned()),
+        retriable: false,
+    }
 }
 
 /// Records `response` as the refusal of `mutation` before any dispatch.
@@ -292,19 +395,21 @@ pub(super) async fn image_create(
         )
         .await;
     }
-    let counts = match app
-        .store_io(|| app.store.image_counts(&scope, &digest))
+    let usage = match app
+        .store_io(|| app.store.image_usage(&scope, &digest))
         .await
     {
         Ok(value) => value,
         Err(error) => return store_failure(&request_id, Some(&op), &error),
     };
-    let bound = if counts.receiving >= substrate_wire::MAX_RECEIVING_IMAGES_PER_SUBJECT {
+    // A receiving record is charged its declared size, against the subject's share and the
+    // store's bytes alike, whether or not a tree of the digest exists.
+    let bound = if usage.subject_receiving >= substrate_wire::MAX_RECEIVING_IMAGES_PER_SUBJECT {
         Some((substrate_wire::IMAGE_LIMIT, "digest"))
-    } else if counts.other_digests >= substrate_wire::MAX_IMAGES {
-        Some((substrate_wire::IMAGE_STORE_FULL, "digest"))
-    } else {
+    } else if has_room(&app, &usage, size_bytes) {
         None
+    } else {
+        Some((substrate_wire::IMAGE_STORE_FULL, "digest"))
     };
     if let Some((code, address)) = bound {
         let response = image_failure(&request_id, Some(&op), code, None, address);
@@ -659,6 +764,19 @@ pub(super) async fn image_complete(
         )
         .await;
     };
+    // A tree no available record names and whose counts this process did not keep is one a
+    // crash left between its publication and its record: it is removed first, so the unpack
+    // counts what it creates. A run holding it keeps it, and the unpack reuses it.
+    let named = match app
+        .store_io(|| app.store.image_available_anywhere(&app.deployment, &digest))
+        .await
+    {
+        Ok(value) => value,
+        Err(error) => return store_failure(&request_id, Some(&op), &error),
+    };
+    if !named && app.image_trees.deferred_counts(&digest).is_none() {
+        let _ = app.driver.image_delete(&digest).await;
+    }
     let unpacked = match app
         .driver
         .image_upload_complete(upload, &digest, existing.image.size_bytes)
@@ -669,19 +787,47 @@ pub(super) async fn image_complete(
             return finish_removing(&app, &scope, &request_id, &op, &digest, &error).await;
         }
     };
-    // A tree another record already published was not unpacked again; it states what the first
-    // unpack created.
-    let (entries, unpacked_bytes) = match (unpacked.entries, unpacked.unpacked_bytes) {
-        (Some(entries), Some(bytes)) => (Some(entries), Some(bytes)),
+    // A tree published before was not unpacked again; it states what its unpack counted, read
+    // from another available record or, for a tree a run kept past its last record, from what
+    // this process kept of it.
+    let counts = match (unpacked.entries, unpacked.unpacked_bytes) {
+        (Some(entries), Some(bytes)) => Some((entries, bytes)),
         _ => match app
             .store_io(|| app.store.image_unpacked_elsewhere(&scope, &digest))
             .await
         {
-            Ok(Some((entries, bytes))) => (Some(entries), Some(bytes)),
-            Ok(None) => (None, None),
+            Ok(Some(counts)) => Some(counts),
+            Ok(None) => app.image_trees.deferred_counts(&digest),
             Err(error) => return store_failure(&request_id, Some(&op), &error),
         },
     };
+    let (entries, unpacked_bytes) = (counts.map(|c| c.0), counts.map(|c| c.1));
+    // The record is charged its unpacked bytes now, whether or not another record names the
+    // tree, and refused with its bytes where the store has no room for them.
+    let usage = match app
+        .store_io(|| app.store.image_usage(&scope, &digest))
+        .await
+    {
+        Ok(value) => value,
+        Err(error) => return store_failure(&request_id, Some(&op), &error),
+    };
+    if !has_room(
+        &app,
+        &usage,
+        unpacked_bytes.unwrap_or(existing.image.size_bytes),
+    ) {
+        let response = finish_removing(
+            &app,
+            &scope,
+            &request_id,
+            &op,
+            &digest,
+            &row_error(substrate_wire::IMAGE_STORE_FULL, "digest"),
+        )
+        .await;
+        app.release_tree(&digest, counts).await;
+        return response;
+    }
     let image = Image {
         digest: unpacked.digest,
         state: ImageState::Available,
@@ -704,12 +850,16 @@ pub(super) async fn image_complete(
     {
         return store_failure(&request_id, Some(&op), &error);
     }
+    // An available record names the tree again and states its counts.
+    app.image_trees.counts.lock().remove(&digest);
     completed(&app.store, StatusCode::OK, &request_id, &op, image)
 }
 
-/// `DELETE /v1/images/{digest}`, `images.delete`: the subject's record goes, and the tree with
-/// the last record of its digest, unless a live run holds it (`image.in-use`, 409).
-#[allow(clippy::too_many_lines)] // The refusals of a delete, then the two places the tree can be held.
+/// `DELETE /v1/images/{digest}`, `images.delete`: the subject's record goes, unless one of the
+/// subject's own live runs holds its tree (`image.in-use`, 409). The tree goes once no available
+/// record names it and no run holds it; a run of any subject defers that to a maintenance round
+/// after the run released it.
+#[allow(clippy::too_many_lines)] // The refusals of a delete, the hold, the record and the tree.
 pub(super) async fn image_delete(
     State(app): State<Arc<App>>,
     Extension(identity): Extension<Identity>,
@@ -796,24 +946,20 @@ pub(super) async fn image_delete(
     {
         return response;
     }
-    match (existing.image.state, existing.upload.as_deref()) {
-        (ImageState::Receiving, upload) => {
-            if let Some(upload) = upload {
-                app.driver.image_upload_abort(upload);
-            }
-        }
-        (ImageState::Available, _) => {
-            let shared = match app
-                .store_io(|| app.store.image_recorded_elsewhere(&scope, &digest))
-                .await
-            {
-                Ok(value) => value,
-                Err(error) => return store_failure(&request_id, Some(&op), &error),
-            };
-            if !shared && let Err(error) = app.driver.image_delete(&digest).await {
-                return finish_driver_error(&app, &scope, &request_id, &op, None, &error).await;
-            }
-        }
+    // Only the subject's own runs refuse its delete: another subject's run on the same tree
+    // neither refuses it nor shows in its answer.
+    if existing.image.state == ImageState::Available
+        && app
+            .image_trees
+            .subject_holds(app.driver.as_ref(), &scope.subject, &digest)
+    {
+        let error = row_error(substrate_wire::IMAGE_IN_USE, "image");
+        return finish_driver_error(&app, &scope, &request_id, &op, None, &error).await;
+    }
+    if let (ImageState::Receiving, Some(upload)) =
+        (existing.image.state, existing.upload.as_deref())
+    {
+        app.driver.image_upload_abort(upload);
     }
     let absence = ImageAbsence {
         digest: digest.clone(),
@@ -832,6 +978,10 @@ pub(super) async fn image_delete(
         .await
     {
         return store_failure(&request_id, Some(&op), &error);
+    }
+    if existing.image.state == ImageState::Available {
+        let counts = existing.image.entries.zip(existing.image.unpacked_bytes);
+        app.release_tree(&digest, counts).await;
     }
     completed(&app.store, StatusCode::OK, &request_id, &op, absence)
 }
@@ -919,6 +1069,65 @@ pub(super) async fn admit_start_image(
 }
 
 impl App {
+    /// Removes the tree of `digest` when no available record names it, under the caller's lock
+    /// of the digest. Where a run holds it, or the removal fails, the tree stays for the
+    /// maintenance round, and `counts`, the entries and bytes its unpack counted, stay in memory
+    /// for a complete that reuses it meanwhile.
+    async fn release_tree(&self, digest: &str, counts: Option<(u64, u64)>) {
+        match self
+            .store_io(|| {
+                self.store
+                    .image_available_anywhere(&self.deployment, digest)
+            })
+            .await
+        {
+            Ok(false) => {}
+            Ok(true) | Err(_) => return,
+        }
+        if self.driver.image_delete(digest).await.is_ok() {
+            self.image_trees.counts.lock().remove(digest);
+        } else if let Some(counts) = counts {
+            self.image_trees
+                .counts
+                .lock()
+                .insert(digest.to_owned(), counts);
+        }
+    }
+
+    /// Removes up to `ORPHAN_TREE_BATCH` published trees that no available record names and no
+    /// run holds: a tree a run kept past its last record, and one a crash left between its
+    /// publication and its record. Run when the daemon starts, before it serves, and in every
+    /// maintenance round, so `MAX_IMAGES` bounds the trees on disk beside the ones runs hold.
+    /// A digest a request holds is left to a later round.
+    pub(super) async fn sweep_image_trees(&self) {
+        self.image_trees.prune(self.driver.as_ref());
+        let Ok(trees) = self.driver.image_trees(TREE_LISTING).await else {
+            return;
+        };
+        let mut removed = 0;
+        for digest in trees {
+            if removed == ORPHAN_TREE_BATCH {
+                break;
+            }
+            let Some(_guard) = self.image_locks.try_lock(&digest) else {
+                continue;
+            };
+            let named = self
+                .store_io(|| {
+                    self.store
+                        .image_available_anywhere(&self.deployment, &digest)
+                })
+                .await;
+            if named.unwrap_or(true) {
+                continue;
+            }
+            if self.driver.image_delete(&digest).await.is_ok() {
+                self.image_trees.counts.lock().remove(&digest);
+                removed += 1;
+            }
+        }
+    }
+
     /// Removes the `receiving` records whose upload is gone: each one an earlier daemon run left,
     /// since an upload lives only in the process that began it, and each one older than
     /// `IMAGE_RECEIVE_TTL_MS` (ADR 0055 decision 6). A digest a request holds is left to a later

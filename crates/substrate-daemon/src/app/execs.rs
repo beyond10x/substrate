@@ -221,6 +221,8 @@ pub(super) async fn exec_start(
     // ADR 0055 decision 7: a start that names an image runs on the driver's tree of it.
     let dispatched = match mutation.input.image.as_ref() {
         Some(image) => {
+            app.image_trees
+                .begin_run(&scope.subject, &image.digest, &id);
             app.driver
                 .start_exec_on_image(&id, &root_name, &git_roots, &mutation.input, &image.digest)
                 .await

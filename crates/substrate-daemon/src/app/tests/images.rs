@@ -251,6 +251,9 @@ async fn a_held_image_is_in_use_and_is_deleted_once_released() {
     create(&app, SUBJECT, &digest, bytes.len() as u64).await;
     chunk(&app, &operation_id(), &digest, 0, &bytes).await;
     complete(&app, &digest).await;
+    // A run of the subject was started on the image and holds its tree.
+    app.image_trees.begin_run(SUBJECT, &digest, "exec_held");
+    memory.running.lock().insert("exec_held".to_owned());
     memory.held.lock().insert(digest.clone());
     let held_op = operation_id();
     let held = delete(&app, &held_op, &digest).await;
@@ -258,6 +261,7 @@ async fn a_held_image_is_in_use_and_is_deleted_once_released() {
     assert_eq!(recorded(&app, SUBJECT, &held_op), OperationState::Terminal);
     let read = call(&app, SUBJECT, "GET", &format!("/v1/images/{digest}"), None).await;
     assert_eq!(read.0, StatusCode::OK, "the record stays: {}", read.1);
+    memory.running.lock().clear();
     memory.held.lock().clear();
     let deleted = delete(&app, &operation_id(), &digest).await;
     assert_eq!(deleted.0, StatusCode::OK, "{}", deleted.1);

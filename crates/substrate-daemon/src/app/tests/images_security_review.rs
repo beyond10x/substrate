@@ -1,6 +1,6 @@
 //! Security review cases of the image routes (ADR 0055 decisions 1, 2, 3, 6 and 7; design 04
 //! § 9), against the in-memory image driver of `snapshot_driver`. Each case states one rule;
-//! a case whose rule does not hold is `#[ignore]`d with the finding it demonstrates.
+//! every case runs.
 //!
 //! The rules:
 //!
@@ -13,7 +13,7 @@
 //! - without the fact, a chunk and a complete are refused by name and recorded refused;
 //! - the answer one subject gets does not depend on another subject's records or runs
 //!   (design 04 § 9: a cross-subject resource is an indistinguishable not-found);
-//! - a tree no record names is removed, so `MAX_IMAGES` bounds the trees on disk.
+//! - a tree no available record names is removed, so `MAX_IMAGES` bounds the trees on disk.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -27,12 +27,12 @@ use sha2::Digest as _;
 use substrate_store::{NewOperation, Scope};
 use substrate_wire::{
     CapabilitySnapshot, CgroupLimitFacts, IMAGE_ARCHIVE_UNSERVED, IMAGE_IN_USE, IMAGE_NOT_FOUND,
-    MAX_IMAGES, NamespaceFacts, OperationState, RootName, Workspace, WorkspaceKind,
-    WorkspaceOrigin, WorkspaceState,
+    IMAGE_STORE_FULL, MAX_IMAGE_RECORDS_PER_SUBJECT, MAX_IMAGES, NamespaceFacts, OperationState,
+    RootName, Workspace, WorkspaceKind, WorkspaceOrigin, WorkspaceState,
 };
 use tower::ServiceExt as _;
 
-use super::snapshot_driver::{image_app, snapshot_app};
+use super::snapshot_driver::{ImageMemory, image_app, snapshot_app};
 use crate::app::{App, Identity, router};
 
 const DEPLOYMENT: &str = "dep_images_review";
@@ -550,6 +550,15 @@ async fn without_the_fact_a_chunk_and_a_complete_are_unserved_and_recorded_refus
     }
 }
 
+/// A run of `subject` holds the tree of `digest`: the daemon records the run as a start on the
+/// image does before dispatch, and the driver answers that the run holds the tree and refuses to
+/// remove it.
+fn run_holds(app: &App, memory: &ImageMemory, subject: &str, digest: &str, run: &str) {
+    app.image_trees.begin_run(subject, digest, run);
+    memory.running.lock().insert(run.to_owned());
+    memory.held.lock().insert(digest.to_owned());
+}
+
 /// The run of [`a_delete_of_an_image_its_own_run_holds_does_not_depend_on_another_subject`]:
 /// the owner publishes, a run of the owner holds the tree (only the owner records the digest
 /// when the hold begins), and, where `other_records` is set, another subject publishes the same
@@ -558,7 +567,7 @@ async fn owner_deletes_while_its_run_holds(other_records: bool) -> (StatusCode, 
     let (_directory, app, memory) = image_app(DEPLOYMENT, |_| {});
     let bytes = b"an archive the owner runs on".to_vec();
     let digest = publish(&app, OWNER, &bytes).await;
-    memory.held.lock().insert(digest.clone());
+    run_holds(&app, &memory, OWNER, &digest, "exec_owner_run");
     if other_records {
         publish(&app, OTHER, &bytes).await;
     }
@@ -569,7 +578,6 @@ async fn owner_deletes_while_its_run_holds(other_records: bool) -> (StatusCode, 
 /// live run holds is `image.in-use`, and the answer does not tell the owner whether another
 /// subject records the same digest.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "finding 1: the answer to a delete of an image the subject's own run holds depends on whether another subject records the digest"]
 async fn a_delete_of_an_image_its_own_run_holds_does_not_depend_on_another_subject() {
     let alone = owner_deletes_while_its_run_holds(false).await;
     assert_eq!(alone.1["error"]["code"], IMAGE_IN_USE, "{}", alone.1);
@@ -585,34 +593,41 @@ async fn a_delete_of_an_image_its_own_run_holds_does_not_depend_on_another_subje
 /// Invariant 1 (design 04 § 9): a subject that has no run on an image is not refused
 /// `image.in-use` because of a run another subject started.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "finding 2: a subject's delete is refused image.in-use by a run only another subject started, which discloses that run"]
 async fn a_delete_is_not_refused_by_a_run_of_another_subject() {
     let (_directory, app, memory) = image_app(DEPLOYMENT, |_| {});
     let bytes = b"an archive two subjects published".to_vec();
     let digest = publish(&app, OWNER, &bytes).await;
     // The owner's run holds the tree: only the owner records the digest when the hold begins.
-    memory.held.lock().insert(digest.clone());
+    run_holds(&app, &memory, OWNER, &digest, "exec_owner_run");
     publish(&app, OTHER, &bytes).await;
-    let owners = delete_as(&app, OWNER, &operation_id(), &digest).await;
-    assert_eq!(owners.0, StatusCode::OK, "setup: {}", owners.1);
-    // The other subject never started a run.
+    // The other subject never started a run: its record goes.
     let others = delete_as(&app, OTHER, &operation_id(), &digest).await;
     assert_ne!(
         others.1["error"]["code"], IMAGE_IN_USE,
         "the other subject is told a run holds the image: {}",
         others.1
     );
+    assert_eq!(others.0, StatusCode::OK, "{}", others.1);
+    // The owner's own run refuses the owner's delete, and the tree stays with its record.
+    let owners = delete_as(&app, OWNER, &operation_id(), &digest).await;
+    assert_eq!(owners.1["error"]["code"], IMAGE_IN_USE, "{}", owners.1);
+    assert!(memory.trees.lock().contains(&digest));
 }
 
 /// Invariant 1 (design 04 § 9): at a full store, a create answers the same whether or not
 /// another subject records the digest, so a create is no oracle of another subject's images.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "finding 3: at a full store, admitted versus image.store-full tells a subject whether another subject records the digest"]
 async fn at_a_full_store_a_create_does_not_tell_whether_another_subject_records_the_digest() {
     let (_directory, app, _memory) = image_app(DEPLOYMENT, |_| {});
+    // Four subjects of MAX_IMAGE_RECORDS_PER_SUBJECT records fill the deployment's MAX_IMAGES.
+    let fillers = MAX_IMAGES / MAX_IMAGE_RECORDS_PER_SUBJECT;
     let mut published = Vec::new();
-    for index in 0..MAX_IMAGES {
-        published.push(publish(&app, OWNER, format!("archive number {index}").as_bytes()).await);
+    for filler in 0..fillers {
+        let subject = format!("local:{}", 3000 + filler);
+        for index in 0..MAX_IMAGE_RECORDS_PER_SUBJECT {
+            let bytes = format!("archive {index} of filler {filler}");
+            published.push(publish(&app, &subject, bytes.as_bytes()).await);
+        }
     }
     let recorded_elsewhere = create_as(&app, OTHER, &operation_id(), &published[0], 17).await;
     let recorded_nowhere = create_as(
@@ -624,18 +639,24 @@ async fn at_a_full_store_a_create_does_not_tell_whether_another_subject_records_
     )
     .await;
     assert_eq!(
-        recorded_elsewhere.0, recorded_nowhere.0,
+        recorded_elsewhere.1["error"]["code"], IMAGE_STORE_FULL,
+        "{}",
+        recorded_elsewhere.1
+    );
+    assert_eq!(
+        error_shape(&recorded_elsewhere),
+        error_shape(&recorded_nowhere),
         "a digest another subject records: {}; a digest nobody records: {}",
-        recorded_elsewhere.1, recorded_nowhere.1
+        recorded_elsewhere.1,
+        recorded_nowhere.1
     );
 }
 
-/// Invariant 2 (ADR 0055 decision 6): the tree of a digest goes when the last record of it goes,
-/// so the trees the store holds are bounded by `MAX_IMAGES`. A `receiving` record of another
-/// subject, made with no byte of the archive, keeps the tree past the owner's delete; when that
-/// record goes too, no record names the tree and nothing removes it.
+/// Invariant 2 (ADR 0055 decision 6, amendment of 2026-11-28): the tree of a digest goes when
+/// the last available record of it goes, so the trees the store holds are bounded by
+/// `MAX_IMAGES`. A `receiving` record of another subject, made with no byte of the archive,
+/// names no tree and does not keep it past the owner's delete.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "finding 4: a tree whose last available record is deleted while another subject's receiving record names its digest is never removed, and MAX_IMAGES no longer bounds the trees"]
 async fn a_tree_no_record_names_is_removed_and_max_images_bounds_the_trees() {
     let (_directory, app, memory) = image_app(DEPLOYMENT, |_| {});
     let rounds = MAX_IMAGES + 1;

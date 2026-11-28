@@ -55,7 +55,7 @@ const DAEMON_OVERRIDE_VARIABLE: &str = "SUBSTRATE_VECTORS_DAEMON";
 /// Pinned independently of the daemon implementation: the clean-room client verifies what ships.
 const ADVERTISED_CONTRACT: &str = "substrate-wire/0.31.0";
 const ADVERTISED_CONTRACT_SHA256: &str =
-    "34b74f7f0714ed5d2b0023d2f02a3ad9a3c137b2640f7233148e6646e6118dba";
+    "efe0610717191a087bda92b4123bfe08a5a3d3f6e1d880eb573a6228d5c7c993";
 
 fn daemon_binary() -> PathBuf {
     std::env::var_os(DAEMON_OVERRIDE_VARIABLE).map_or_else(|| PathBuf::from(DAEMON), PathBuf::from)

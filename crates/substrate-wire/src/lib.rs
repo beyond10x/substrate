@@ -17,7 +17,7 @@ pub const API_VERSION: &str = "v1";
 /// Moving either member is an explicit coordinated promotion (Atlas ADR 0019).
 pub const ADVERTISED_CONTRACT_BUNDLE: &str = "substrate-wire/0.31.0";
 pub const ADVERTISED_CONTRACT_BUNDLE_SHA256: &str =
-    "34b74f7f0714ed5d2b0023d2f02a3ad9a3c137b2640f7233148e6646e6118dba";
+    "efe0610717191a087bda92b4123bfe08a5a3d3f6e1d880eb573a6228d5c7c993";
 pub const MAX_FILE_BYTES: u64 = 1_048_576;
 /// Most characters of `old_text` and `new_text` in a v2 file edit and of `text` in a line-patch
 /// edit: the `maxLength` their input schemas publish, which JSON Schema counts in characters, not
@@ -241,7 +241,9 @@ pub const IMAGE_ENTRY_REFUSED: &str = "image.entry-refused";
 pub const IMAGE_ARCHIVE_LIMIT: &str = "image.archive-limit";
 /// The subject already receives [`MAX_RECEIVING_IMAGES_PER_SUBJECT`] images (ADR 0055 decision 6).
 pub const IMAGE_LIMIT: &str = "image.limit";
-/// The store already holds [`MAX_IMAGES`] trees (ADR 0055 decision 6).
+/// A create or complete would pass [`MAX_IMAGE_RECORDS_PER_SUBJECT`] records of the subject,
+/// [`MAX_IMAGES`] records of the deployment, or the byte bounds of the store (ADR 0055 decision
+/// 6 and its amendment of 2026-11-28). The answer names no other subject.
 pub const IMAGE_STORE_FULL: &str = "image.store-full";
 /// No image of this digest is a record of the requesting subject (ADR 0055 decision 1).
 pub const IMAGE_NOT_FOUND: &str = "image.not-found";
@@ -280,8 +282,12 @@ pub const MAX_IMAGE_LINK_TARGET_BYTES: u64 = 4_095;
 pub const IMAGE_RECEIVE_TTL_MS: u64 = 900_000;
 /// The most images one subject may be receiving at once (ADR 0055 decision 6).
 pub const MAX_RECEIVING_IMAGES_PER_SUBJECT: u64 = 4;
-/// The most trees the store holds (ADR 0055 decision 6).
+/// The most image records of a deployment, and so the most trees an available record names
+/// (ADR 0055 decision 6, amended 2026-11-28).
 pub const MAX_IMAGES: u64 = 64;
+/// The most image records one subject holds, `receiving` and `available` together (ADR 0055,
+/// amendment of 2026-11-28).
+pub const MAX_IMAGE_RECORDS_PER_SUBJECT: u64 = 16;
 /// The most top-level entries the view of a run on an image binds.
 pub const MAX_IMAGE_VIEW_ENTRIES: u64 = 256;
 /// How many host directories one start may declare read-only (ADR 0010, amended 2026-11-20).

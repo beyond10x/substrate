@@ -530,6 +530,9 @@ pub struct DaemonConfig {
     /// `None` proves no `image.archive` fact: every image create and every start that names an
     /// image is refused. A directory the open refuses leaves the fact absent; the daemon serves.
     pub image_store: Option<PathBuf>,
+    /// The bytes of unpacked data the image store holds, every record charged its own unpacked
+    /// bytes (ADR 0055 decision 6, amendment of 2026-11-28); a subject's share is a quarter.
+    pub image_store_bytes: u64,
     /// Operator-declared trusted keys for delegated context (ADR 0011).
     ///
     /// Verifying material only, resolved once at startup. An empty list is a real posture, not a
@@ -687,6 +690,7 @@ impl DaemonConfig {
             ca_bundle: None,
             exec_gate: None,
             image_store: None,
+            image_store_bytes: crate::DEFAULT_IMAGE_STORE_BYTES,
             delegated_context_keys: Vec::new(),
             require_delegated_context: false,
             tcp: None,
@@ -796,6 +800,7 @@ pub async fn serve(config: DaemonConfig) -> anyhow::Result<()> {
     let configured = Arc::get_mut(&mut app)
         .context("configure capture policy before sharing the application")?;
     configured.allow_unrecorded_sessions = config.allow_unrecorded_sessions;
+    configured.image_store_bytes = config.image_store_bytes;
     configured.local_endpoints = config
         .local_endpoints
         .iter()

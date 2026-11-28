@@ -30,6 +30,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   replays by its operation id; a record of another subject is `image.not-found`. A receiving
   record left by a restart, or older than `IMAGE_RECEIVE_TTL_MS` (15 minutes), is removed with
   its bytes. The ledger schema moves to version 3, which adds the `images` table.
+- The image store's bounds (ADR 0055, amendment of 2026-11-28): a subject holds at most
+  `MAX_IMAGE_RECORDS_PER_SUBJECT` (16) records and a deployment `MAX_IMAGES` (64), and
+  `--image-store-bytes` (default 16 GiB) bounds the bytes, a quarter of them per subject. Every
+  record is charged on its own, its declared size while it is received and its unpacked bytes
+  once available, whether or not another record names the same tree; beyond a bound a create or
+  a complete is `image.store-full`, whose answer names no other subject. A delete is
+  `image.in-use` only while a run of the deleting subject holds the tree. A tree goes once no
+  available record names it and no run holds it; the daemon's sweep removes every other
+  published tree when it starts and in each maintenance round, at most 16 a round.
 - Contract bundle `substrate-wire/0.30.0` (ADR 0054), which the daemon and the Rust SDK
   advertised before `0.31.0`. It adds no route and keeps the 45 routes of `0.29.0`. It publishes the local
   endpoint: an aperture the operator declares whose destination is a directory of Unix sockets.

@@ -51,7 +51,10 @@ Each is a claim that can be checked. Breaking one is a design change, not a refa
    digits); the optional fact `image.archive` with its three bounds, at most
    `MAX_IMAGE_ARCHIVE_BYTES`, `MAX_IMAGE_UNPACKED_BYTES` and `MAX_IMAGE_ENTRIES`; a chunk of at
    most `MAX_IMAGE_CHUNK_BYTES`; the optional `image` on the exec start and on a session start's
-   exec, which the applied record echoes; the events `image.created` and `image.deleted`; and the
+   exec, which the applied record echoes; the events `image.created` and `image.deleted`; the
+   record bounds `MAX_IMAGE_RECORDS_PER_SUBJECT` (16) and `MAX_IMAGES` (64), with every record
+   charged its own bytes against the subject's share and the store's bytes, so
+   `image.store-full` names no other subject (ADR 0055, amendment of 2026-11-28); and the
    sixteen codes of `IMAGE_REFUSALS`, each with a vector. The bounds are literals in the bundle,
    because the renderer binds no new `$wire` constant, and each is held to its wire constant, and
    each refusal to its row, by `cargo xtask check-bundle 0.31.0` (`xtask/src/bundle/images.rs`),
@@ -470,7 +473,7 @@ already ahead of `0.4.0` — `ExecStartInput::read_only_roots` (the `ExecStartIn
 `crates/substrate-wire/src/lib.rs`) has no `0.4.0` schema — and no bound sits *on* a type as a
 derive attribute. The bounds the schemas state are free constants: the wire crate's own
 `pub const MAX_…`/`MIN_…` items (`grep -c '^pub const \(MAX\|MIN\)_' crates/substrate-wire/src/lib.rs`
-= 75), which a schema binds with the `{"$wire": "CONSTANT"}` marker, plus the daemon- and
+= 76), which a schema binds with the `{"$wire": "CONSTANT"}` marker, plus the daemon- and
 host-local literals their enforcement sites hold — `PIPE_MAX_FRAME_BYTES`,
 `PIPE_MAX_INPUT_BYTES` and `PIPE_MAX_QUEUED_FRAMES` in `crates/substrate-daemon/src/app.rs`, and
 `PIPE_FRAME_BYTES` and `PIPE_QUEUED_FRAMES` in `crates/substrate-host/src/process.rs`.

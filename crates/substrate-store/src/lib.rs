@@ -44,7 +44,7 @@ pub use host_processes::{
     HostProcessRefusal, HostProcessRenewal, HostProcessStartReservation, HostProcessState,
     HostProcessStopReservation, HostProcessTransition, NewHostProcess,
 };
-pub use images::{ImageCounts, ImageRecord, StaleImage};
+pub use images::{ImageRecord, ImageUsage, StaleImage};
 pub use leases::{ExpiredLease, LeaseClock, LeaseResource, NewLease};
 pub use operations::{
     NewOperation, OperationCapacity, Reservation, ResourceCapacity, StoredAnswer,

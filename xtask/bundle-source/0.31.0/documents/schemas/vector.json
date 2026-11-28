@@ -6691,14 +6691,14 @@
               "state": {
                 "additionalProperties": false,
                 "properties": {
-                  "trees": {
-                    "description": "The distinct digests the deployment's records name.",
+                  "records": {
+                    "description": "The image records of the deployment, of every subject.",
                     "minimum": 0,
                     "type": "integer"
                   }
                 },
                 "required": [
-                  "trees"
+                  "records"
                 ],
                 "type": "object"
               }

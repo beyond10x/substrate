@@ -126,7 +126,7 @@ may limit which files its run executes, with `sandbox.exec_subpaths` and
 | `POST` | `/v1/images/{digest}/complete` | verify the digest and unpack the archive |
 | `GET` | `/v1/images` | list the subject's images |
 | `GET` | `/v1/images/{digest}` | read one image |
-| `DELETE` | `/v1/images/{digest}` | delete an image no run holds |
+| `DELETE` | `/v1/images/{digest}` | delete an image none of your runs holds |
 
 An image is a gzip-compressed tar named by the sha256 of its bytes. An exec or session start
 names one with `image`, and its run sees the image in place of the host's system paths. Served

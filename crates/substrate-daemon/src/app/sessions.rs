@@ -508,6 +508,8 @@ pub(super) async fn pipe_session_start(
     // ADR 0055 decision 7: a session whose exec names an image runs on the driver's tree of it.
     let dispatched = match mutation.input.exec.image.as_ref() {
         Some(image) => {
+            app.image_trees
+                .begin_run(&scope.subject, &image.digest, &exec_id);
             app.driver
                 .start_pipe_session_on_image(
                     &exec_id,

@@ -269,6 +269,12 @@ pub struct App {
     workspace_locks: WorkspaceLockDomains,
     /// The lock stripes of the image routes, one per digest of the deployment (ADR 0055).
     pub(super) image_locks: super::images::ImageLocks,
+    /// The runs of each subject on each image and the counts of a tree a run kept past its last
+    /// record (ADR 0055, amendment of 2026-11-28).
+    pub(super) image_trees: super::images::ImageTrees,
+    /// The bytes of unpacked data the image store holds, charged per record; a subject's share
+    /// is a quarter of it. Set by the composition root from `--image-store-bytes`.
+    pub image_store_bytes: u64,
     maintenance_nudge: Notify,
     /// Claimed sessions whose containment kill is unproven, retried by `contain_pending`.
     pub(super) containments: PendingContainments,
@@ -424,6 +430,8 @@ impl App {
             provisional_recovery: Mutex::new(()),
             workspace_locks: WorkspaceLockDomains::default(),
             image_locks: super::images::ImageLocks::default(),
+            image_trees: super::images::ImageTrees::default(),
+            image_store_bytes: super::images::DEFAULT_IMAGE_STORE_BYTES,
             maintenance_nudge: Notify::new(),
             containments: PendingContainments::default(),
             blocking_store_slots: Arc::new(Semaphore::new(16)),
@@ -564,6 +572,7 @@ impl App {
         self.reconcile_provisional_resources().await;
         self.persist_completed_execs().await;
         self.sweep_stale_images().await;
+        self.sweep_image_trees().await;
         // An exec recorded `unknown` because the driver could not prove its cgroup empty may
         // still hold processes, and acknowledging it above did not end them. Every round kills
         // those trees again, before any early return below, so none waits for a restart. Its
