@@ -10,7 +10,7 @@ fails when the two differ. Earlier releases are in the
 [full changelog](https://github.com/beyond10x/substrate/blob/main/CHANGELOG.md). The
 [confinement adapters](./concepts/adapters.md) page explains each adapter the notes name.
 
-The newest release is 0.29.0, published on 26 November 2026. The
+The newest release is 0.30.0, published on 28 November 2026. The
 [status page](./status.md#newest-release) summarizes it.
 
 A release that moves the contract bundle needs its SDK clients upgraded with the daemon. See the
@@ -18,91 +18,60 @@ A release that moves the contract bundle needs its SDK clients upgraded with the
 
 <!-- Generated from CHANGELOG.md by `cargo xtask docs-releases`. Edit CHANGELOG.md, not the text below. -->
 
-## 0.29.0 (2026-11-26)
+## 0.30.0 (2026-11-28)
 
-### Added in 0.29.0
+### Added in 0.30.0
 
-- Static musl release archives: every release attaches
-  `substrate-daemon-<version>-x86_64-unknown-linux-musl.tar.gz` and
-  `b10x-substrate-<version>-x86_64-unknown-linux-musl.tar.gz` beside the two `gnu` archives, each
-  holding one statically linked executable that runs on any x86_64 Linux, whatever its C
-  library. They are built from the Dockerfile's `release-binaries-musl` stage of the same pinned
-  image, with OpenSSL compiled in from source; `SHA256SUMS` and its keyless signature cover all
-  four archives. Each musl archive also carries `musl-COPYRIGHT`, the licence and copyright
-  notice of the musl C library linked into its binary, committed unchanged as
-  `licenses/musl-COPYRIGHT`. The musl build selects the packages and targets the `gnu` build
-  selects, so both resolve the same dependency features. Before any image tag moves, `release.yml` refuses a musl binary with a program
-  interpreter or a dynamic section naming a shared library, or one that does not answer
-  `--version` with the release's version in a digest-pinned Alpine 3.24.4 image; a recovery of
-  a tag whose source has no musl stage publishes the `gnu` archives alone and says so. The job
-  `musl-binaries` of `release-lanes.yml` runs the same build and checks on every pull request
-  that changes what they build. The `gnu` archives, their names, their checks and the images are
-  unchanged. The binaries keep musl's own allocator until a recorded measurement shows mimalloc
-  is not slower on their allocation-heavy path. Held by the musl cases of the `xtask` test
-  binary `release_workflow`, which run the release's steps offline against fake `readelf`,
-  `docker` and `gh`.
-- `substrate_host` builds for `x86_64-unknown-linux-musl`: its three `RENAME_NOREPLACE` renames
-  make `renameat2` as the system call (on glibc `rename::tests` compares it with nix's wrapper),
-  and its `ioctl` requests and control-message lengths take the type each C library declares.
-- `substrate_host::confinement::LimitUnread` and `RunObservation.limit_unread`, and the member
-  `limit_unread` of the `run_ended` audit record (design 36 D27). An ended `oci` run whose main
-  process ended by `SIGKILL` that neither the adapter nor the embedder sent, and whose runtime
-  state holds no `OOMKilled`, names no limit and states `unattributed_kill`. Every other run on
-  every adapter states nothing, and a run never has both a limit and the statement. The member
-  is no limit: a consumer that counts limit hits counts `limit`. No Rust consumer breaks at
-  compile time (`RunObservation` and `RunEnded` are `#[non_exhaustive]`); a reader of the
-  serialized record that refuses unknown members refuses a record with the new member. Held by
-  `a_sigkill_no_source_explains_names_no_limit_and_is_stated` and the monitor's cases in
-  `confinement::oci::tests`, the record's JSON case in `confinement::tests`, and the `oci` lane
-  case `ESS confinement oci unattributed kill`, a command that sends `SIGKILL` to itself.
-- `scripts/wait-checks.sh` waits for a pull request's checks or a commit's check runs and exits
-  by what they came to: 0 when every check succeeded or was skipped or neutral, 1 when one
-  ended any other way (a startup failure and a stale check included), 3 when one is still
-  pending at its timeout, which is wall time, or none is reported, and 2 when `gh` fails on
-  three asks in a row. It is POSIX sh over `gh` and `jq` and only reads. `--from` decides once
-  on a list `gh` printed, and the module `wait_checks` of the `xtask` test binary `bot_scripts`
-  holds each status on lists recorded from this repository.
-- `substrate_host::confinement::RunUsage` and `RunObservation.usage`, and the member `usage` of
-  the `run_ended` audit record (design 36 § 3a, D29 to D38). An ended run on `linux`, on
-  `systemd` around `linux` and on `systemd` around `local` carries `wall_time_us` (from the
-  start to the leader's exit), `cpu_time_us`, `memory_peak_bytes` and `processes_peak`, named
-  and counted as the wire's `ResourceUsage`, also beside the limit that ended it and on an
-  `Unknown` run. A figure that cannot be read is absent and the others are kept; reading them
-  refuses nothing and changes no state. `oci`, `pod`, `local` and `macos` leave `usage` absent.
-  An exec that asked for `measurements` takes the three counters from its terminal sample, and
-  no wire byte changes: an exec that asked for none still has no `resource.usage`. No Rust
-  consumer breaks at compile time (`RunObservation`, `RunEnded` and `RunUsage` are
-  `#[non_exhaustive]`; build a `RunUsage` from `RunUsage::default()`); a reader of the
-  serialized record that refuses unknown members refuses a record with `usage`. Held by the
-  unit cases of `process.rs`, `confinement::systemd`, `confinement::linux` and
-  `confinement::tests`, and by the lane cases `ESS confinement linux usage`,
-  `ESS confinement systemd local usage` and `ESS confinement systemd linux usage`: a run that
-  sleeps one second in eight processes, allocates 64 MiB and spends one second of CPU carries at
-  least each figure, and at most what its bounds let it reach, on its observation and on its
-  `run_ended`.
+- Contract bundle `substrate-wire/0.31.0` (ADR 0055), which the daemon and the Rust SDK
+  advertise. It adds six routes and keeps the 45 routes of `0.30.0`. It publishes images: a root
+  filesystem received as a gzip-compressed tar in chunks, named by the sha256 of its bytes
+  (`sha256:` and 64 lower-case hex digits), unpacked once per digest and shared by every subject
+  that holds a record of it. The routes are `images.create` (`POST /v1/images`), `images.chunk`
+  (`POST /v1/images/{digest}/chunks`), `images.complete` (`POST /v1/images/{digest}/complete`),
+  `images.delete` (`DELETE /v1/images/{digest}`), `images.get` and `images.list`, under the
+  `exec` scope of a hosted listener. The optional fact `image.archive` states the store's bounds
+  (at most `MAX_IMAGE_ARCHIVE_BYTES`, 100 MiB, `MAX_IMAGE_UNPACKED_BYTES`, 1 GiB, and
+  `MAX_IMAGE_ENTRIES`, 65,536) and is published only where the open proved the store and a run on
+  an image. The exec start and a session start's exec gain the optional `image`, which the
+  applied record echoes; the run sees the image's top-level entries read-only in place of the
+  host's system paths. The events `image.created` and `image.deleted` name the digest. The
+  sixteen refusals of `IMAGE_REFUSALS` are published with a vector each. A start without the new
+  member serializes and hashes as on `0.30.0`. `cargo xtask check-bundle 0.31.0` holds each
+  bound to its wire constant and each refusal to its row (`xtask/src/bundle/images.rs`).
+- The daemon serves images with `--image-store <directory>`, which has no default and is refused
+  beside `--driver kubernetes`. Every image mutation is durable before the driver is reached and
+  replays by its operation id; a record of another subject is `image.not-found`. A receiving
+  record left by a restart, or older than `IMAGE_RECEIVE_TTL_MS` (15 minutes), is removed with
+  its bytes. The ledger schema moves to version 3, which adds the `images` table.
+- The image store's bounds (ADR 0055, amendment of 2026-11-28): a subject holds at most
+  `MAX_IMAGE_RECORDS_PER_SUBJECT` (16) records and a deployment `MAX_IMAGES` (64), and
+  `--image-store-bytes` (default 16 GiB) bounds the bytes, a quarter of them per subject. Every
+  record is charged on its own, its declared size while it is received and its unpacked bytes
+  once available, whether or not another record names the same tree; beyond a bound a create or
+  a complete is `image.store-full`, whose answer names no other subject. A delete is
+  `image.in-use` only while a run of the deleting subject holds the tree. A tree goes once no
+  available record names it and no run holds it; the daemon's sweep removes every other
+  published tree when it starts and in each maintenance round, at most 16 a round.
+- Contract bundle `substrate-wire/0.30.0` (ADR 0054), which the daemon and the Rust SDK
+  advertised before `0.31.0`. It adds no route and keeps the 45 routes of `0.29.0`. It publishes the local
+  endpoint: an aperture the operator declares whose destination is a directory of Unix sockets.
+  A start selects one by name through `sandbox.aperture` or `sandbox.apertures`. The
+  `exec.egress-apertures` fact lists it with destination `local:<port>`, and only after its
+  mechanism was proved. Its applied aperture has mechanism `local-endpoint-forwarder`, `listen`
+  and `key`, and names no host path. The optional `sandbox.local_endpoint_key` on the exec start
+  and on a session start's exec (1 to `MAX_LOCAL_ENDPOINT_KEY_BYTES`, 64, bytes of
+  `^[a-z0-9][a-z0-9-]*$`) names the socket; without it the socket is named by the run's id. The
+  three refusals `exec.local-endpoints-unserved` (501),
+  `exec.local-endpoint-key-without-endpoint` (422) and `exec.local-endpoint-key-in-use` (409)
+  are published with a vector each. A start without the new member serializes and hashes as on
+  `0.29.0`. `cargo xtask check-bundle 0.30.0` holds each value to its wire constant
+  (`xtask/src/bundle/local_endpoints.rs`). The checks of design 37's executable lists now bind
+  `0.29.0` and every later bundle.
 
-### Changed in 0.29.0
+### Changed in 0.30.0
 
-- `b10x-substrate-host` makes `memfd_create` and `renameat2` as system calls on every Linux C
-  library, so a binary that embeds it links against glibc older than 2.27 and against musl. A
-  unit test of the crate refuses a source file that calls either C library wrapper outside
-  `memfd.rs` and `rename.rs`; on glibc the tests compare the `renameat2` system call with nix's
-  wrapper over twelve cases.
-- The `oci` adapter reads a container's state once after the runtime client returns, and
-  publishes the run's end once that read and the removal are done (design 36 D28). Measured on
-  a standard hosted runner on 2026-11-25, 610 memory-bound kills: the flag was at the first read
-  in 482 and at no later read within 5 s in the other 128. The `oci` lane's memory case passes
-  with either of the two ends design 36 allows, `memory`, or no limit and `unattributed_kill`,
-  and prints which it read; any other end fails it.
-- Every Linux workflow job runs on a runner image named by its version: `ubuntu-26.04` for the
-  gate, the change classification, the chart and namespace lanes, the pages build and the
-  release, and `ubuntu-24.04` for the release lanes, as before. The Ubuntu release a job runs on
-  moves only with a commit; the image's weekly updates still arrive. `every_job_runs_on_a_runner_image_named_by_its_version` in
-  `xtask/tests/release_workflow.rs` holds the table. The documentation site's job runs in the
-  website repository's reusable workflow, pinned by commit, which names its own runner. The
-  host crate's executable-list lane cases list the directory that holds each tool's file, with
-  every symbolic link followed, so a tool kept as a link out of `/usr/bin` (Ubuntu 26.04's
-  `ln`, `env`, `cat`, `ls` and `mkdir`) is admitted by the directory it lies in. A case in
-  `ess_confinement_linux` holds that rule on a staged directory of links, on any host, without
-  privilege or a mount. The staged-mount cases still run on a workstation only: a hosted runner
-  grants a user namespace no mount.
+- The daemon's Unix socket path names a socket that already listens and is mode `0600`: the
+  socket is bound, listening and restricted at a staging name in the same directory and then
+  renamed onto the path, so a client finds no path or one that accepts a connection. The test
+  helpers that start a daemon take a connection that the socket accepts as its readiness, never
+  the path's existence (`readiness::unix_socket_accepts` in `test-support/readiness.rs`).
