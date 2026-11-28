@@ -36,6 +36,8 @@ mod git_baselines;
 pub mod host_process;
 #[cfg(target_os = "linux")]
 pub mod image;
+#[cfg(all(test, target_os = "linux"))]
+mod image_view_security_tests;
 mod observation;
 // Which bytes of a bounded output stream a run keeps (design 29). Published through `confinement`,
 // which re-exports its public types.
