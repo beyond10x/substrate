@@ -2104,6 +2104,8 @@ mod exec_lists;
 
 mod images;
 
+mod images_security_review;
+
 /// A driver that states a snapshot and dispatches nothing, for the cases of a test module that
 /// hold an answer the daemon gives before dispatch. This file is the test composition root, so
 /// it is the one place such a driver is written (`tests/driver_port.rs`).
