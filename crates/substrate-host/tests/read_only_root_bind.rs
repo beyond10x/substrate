@@ -56,6 +56,7 @@ fn root(host_path: &Path) -> ReadOnlyRoot {
 
 fn exec_input(snapshot: &str, argv: &[&str], read_only_roots: Vec<ReadOnlyRoot>) -> ExecStartInput {
     ExecStartInput {
+        image: None,
         writable_roots: Vec::new(),
         read_only_roots,
         read_only_files: Vec::new(),

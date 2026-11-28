@@ -107,6 +107,27 @@ pub(super) async fn exec_start(
         }
         Err(StartRefusal::Unrecorded(response)) => return response,
     };
+    if let Err(response) = super::images::admit_start_image(
+        &app,
+        &scope,
+        &request_id,
+        &mutation.op,
+        mutation.input.image.as_ref(),
+    )
+    .await
+    {
+        return refuse_before_dispatch_response(
+            &app,
+            &identity,
+            &request_id,
+            "exec.start",
+            "POST",
+            "/v1/execs",
+            &mutation,
+            response,
+        )
+        .await;
+    }
     let operation = mutation.op.clone();
     let lease = match mutation.input.lease_ttl_ms {
         Some(ttl_ms) => match new_lease(&app, &identity, ttl_ms, &request_id, &operation) {
@@ -197,11 +218,20 @@ pub(super) async fn exec_start(
     ) {
         return response;
     }
-    match app
-        .driver
-        .start_exec_with_git_roots(&id, &root_name, &git_roots, &mutation.input)
-        .await
-    {
+    // ADR 0055 decision 7: a start that names an image runs on the driver's tree of it.
+    let dispatched = match mutation.input.image.as_ref() {
+        Some(image) => {
+            app.driver
+                .start_exec_on_image(&id, &root_name, &git_roots, &mutation.input, &image.digest)
+                .await
+        }
+        None => {
+            app.driver
+                .start_exec_with_git_roots(&id, &root_name, &git_roots, &mutation.input)
+                .await
+        }
+    };
+    match dispatched {
         DispatchOutcome::Observed(mut observation) => {
             observation.resource.lease = lease.as_ref().map(NewLease::observation);
             app.driver

@@ -377,6 +377,27 @@ pub(super) async fn pipe_session_start(
         }
         Err(StartRefusal::Unrecorded(response)) => return response,
     };
+    if let Err(response) = super::images::admit_start_image(
+        &app,
+        &scope,
+        &request_id,
+        &mutation.op,
+        mutation.input.exec.image.as_ref(),
+    )
+    .await
+    {
+        return refuse_before_dispatch_response(
+            &app,
+            &identity,
+            &request_id,
+            "session.start",
+            "POST",
+            "/v1/sessions",
+            &mutation,
+            response,
+        )
+        .await;
+    }
     let operation = mutation.op.clone();
     let ttl_ms = mutation
         .input
@@ -484,11 +505,31 @@ pub(super) async fn pipe_session_start(
     ) {
         return response;
     }
-    match app
-        .driver
-        .start_pipe_session_with_git_roots(&exec_id, &root_name, &git_roots, &mutation.input)
-        .await
-    {
+    // ADR 0055 decision 7: a session whose exec names an image runs on the driver's tree of it.
+    let dispatched = match mutation.input.exec.image.as_ref() {
+        Some(image) => {
+            app.driver
+                .start_pipe_session_on_image(
+                    &exec_id,
+                    &root_name,
+                    &git_roots,
+                    &mutation.input,
+                    &image.digest,
+                )
+                .await
+        }
+        None => {
+            app.driver
+                .start_pipe_session_with_git_roots(
+                    &exec_id,
+                    &root_name,
+                    &git_roots,
+                    &mutation.input,
+                )
+                .await
+        }
+    };
+    match dispatched {
         DispatchOutcome::Observed(mut observation) => {
             observation.resource.lease = Some(lease.observation());
             app.driver

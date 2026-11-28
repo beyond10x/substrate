@@ -525,6 +525,11 @@ pub struct DaemonConfig {
     /// driver's open refuses stops `serve` before it listens; an open that withholds the facts
     /// lets it serve without them.
     pub exec_gate: Option<PathBuf>,
+    /// The image store's directory (`HostConfig::image_store`, ADR 0055 decision 6).
+    ///
+    /// `None` proves no `image.archive` fact: every image create and every start that names an
+    /// image is refused. A directory the open refuses leaves the fact absent; the daemon serves.
+    pub image_store: Option<PathBuf>,
     /// Operator-declared trusted keys for delegated context (ADR 0011).
     ///
     /// Verifying material only, resolved once at startup. An empty list is a real posture, not a
@@ -681,6 +686,7 @@ impl DaemonConfig {
             writable_roots: Vec::new(),
             ca_bundle: None,
             exec_gate: None,
+            image_store: None,
             delegated_context_keys: Vec::new(),
             require_delegated_context: false,
             tcp: None,
@@ -1126,6 +1132,7 @@ fn check_kubernetes_selection(config: &DaemonConfig) -> anyhow::Result<()> {
         ("writable_roots", !config.writable_roots.is_empty()),
         ("ca_bundle", config.ca_bundle.is_some()),
         ("exec_gate", config.exec_gate.is_some()),
+        ("image_store", config.image_store.is_some()),
     ];
     if let Some((field, _)) = declared.into_iter().find(|(_, declared)| *declared) {
         bail!(
@@ -1172,6 +1179,7 @@ fn open_host_driver(
     host_config.aperture_root = aperture_state_root(&config.state);
     host_config.ca_bundle.clone_from(&config.ca_bundle);
     host_config.exec_gate.clone_from(&config.exec_gate);
+    host_config.image_store.clone_from(&config.image_store);
     // ADR 0036 S2: host processes are served only by a daemon whose one listener is the personal
     // Unix socket, and only once the driver proved the delegated cgroup root usable for process
     // cgroups. Any other daemon opens no driver and publishes no `process.host`; every start it

@@ -2102,14 +2102,19 @@ mod review_replay_grant_cases;
 
 mod exec_lists;
 
+mod images;
+
 /// A driver that states a snapshot and dispatches nothing, for the cases of a test module that
 /// hold an answer the daemon gives before dispatch. This file is the test composition root, so
 /// it is the one place such a driver is written (`tests/driver_port.rs`).
 mod snapshot_driver {
+    use std::collections::{BTreeSet, HashMap};
     use std::sync::Arc;
 
+    use parking_lot::Mutex;
     use substrate_host::{
-        DispatchOutcome, Driver, DriverError, ExecObservation, Listed, WorkspaceDestroyProgress,
+        DispatchOutcome, Driver, DriverError, DriverErrorClass, ExecObservation, ImageUnpacked,
+        Listed, WorkspaceDestroyProgress,
     };
     use substrate_store::Store;
     use substrate_wire::{
@@ -2120,7 +2125,46 @@ mod snapshot_driver {
 
     const DISPATCH: &str = "a snapshot driver is never dispatched to";
 
-    struct SnapshotDriver(CapabilitySnapshot);
+    struct SnapshotDriver(CapabilitySnapshot, Option<Arc<ImageMemory>>);
+
+    /// What an image driver of the tests holds: each upload's bytes by key, the published
+    /// digests, the digests a run holds, and the digests a start was dispatched on.
+    #[derive(Default)]
+    pub(in crate::app::tests) struct ImageMemory {
+        pub(in crate::app::tests) uploads: Mutex<HashMap<String, Vec<u8>>>,
+        pub(in crate::app::tests) trees: Mutex<BTreeSet<String>>,
+        pub(in crate::app::tests) held: Mutex<BTreeSet<String>>,
+        pub(in crate::app::tests) dispatched: Mutex<Vec<String>>,
+    }
+
+    /// [`snapshot_app`] whose snapshot also states the `image.archive` fact and whose driver
+    /// receives images into memory: it compares the digest, publishes the digest as a tree of two
+    /// entries, and refuses a delete of a held tree `image.in-use`. A start on an image is
+    /// recorded and not dispatched, with the code `test.dispatched-on-image`.
+    pub(in crate::app::tests) fn image_app(
+        deployment: &str,
+        edit: impl FnOnce(&mut CapabilitySnapshot),
+    ) -> (tempfile::TempDir, Arc<crate::app::App>, Arc<ImageMemory>) {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let mut snapshot = super::minimum_host_driver(directory.path()).machine();
+        snapshot.facts.image_archive = Some(substrate_wire::ImageArchiveFacts {
+            max_archive_bytes: substrate_wire::MAX_IMAGE_ARCHIVE_BYTES,
+            max_unpacked_bytes: substrate_wire::MAX_IMAGE_UNPACKED_BYTES,
+            max_entries: substrate_wire::MAX_IMAGE_ENTRIES,
+        });
+        edit(&mut snapshot);
+        let memory = Arc::new(ImageMemory::default());
+        let store = Arc::new(Store::open(":memory:").expect("state store"));
+        let driver = SnapshotDriver(snapshot, Some(Arc::clone(&memory)));
+        let app = crate::app::App::new(store, Arc::new(driver), deployment).expect("application");
+        (directory, app, memory)
+    }
+
+    fn memory_of(driver: &SnapshotDriver) -> Result<&ImageMemory, DriverError> {
+        driver.1.as_deref().ok_or_else(|| {
+            DriverError::unserved(substrate_wire::IMAGE_ARCHIVE_UNSERVED, "no store", "image")
+        })
+    }
 
     /// An application over an in-memory store whose driver states the minimum host driver's
     /// snapshot as `edit` leaves it, and panics on every call but `machine`: a case that gets an
@@ -2133,7 +2177,7 @@ mod snapshot_driver {
         let mut snapshot = super::minimum_host_driver(directory.path()).machine();
         edit(&mut snapshot);
         let store = Arc::new(Store::open(":memory:").expect("state store"));
-        let app = crate::app::App::new(store, Arc::new(SnapshotDriver(snapshot)), deployment)
+        let app = crate::app::App::new(store, Arc::new(SnapshotDriver(snapshot, None)), deployment)
             .expect("application");
         (directory, app)
     }
@@ -2142,6 +2186,109 @@ mod snapshot_driver {
     impl Driver for SnapshotDriver {
         fn machine(&self) -> CapabilitySnapshot {
             self.0.clone()
+        }
+
+        async fn image_upload_begin(&self, upload: &str) -> Result<(), DriverError> {
+            memory_of(self)?
+                .uploads
+                .lock()
+                .insert(upload.to_owned(), Vec::new());
+            Ok(())
+        }
+
+        async fn image_upload_append(
+            &self,
+            upload: &str,
+            offset: u64,
+            bytes: &[u8],
+        ) -> Result<u64, DriverError> {
+            let memory = memory_of(self)?;
+            let mut uploads = memory.uploads.lock();
+            let received = uploads.get_mut(upload).ok_or_else(|| {
+                DriverError::failed("image.store-failed", "no upload of this key")
+            })?;
+            if received.len() as u64 != offset {
+                return Err(DriverError {
+                    class: DriverErrorClass::Conflict,
+                    code: substrate_wire::IMAGE_CHUNK_OUT_OF_ORDER,
+                    message: "out of order".to_owned(),
+                    address: Some("offset".to_owned()),
+                    retriable: false,
+                });
+            }
+            received.extend_from_slice(bytes);
+            Ok(received.len() as u64)
+        }
+
+        async fn image_upload_complete(
+            &self,
+            upload: &str,
+            digest: &str,
+            size_bytes: u64,
+        ) -> Result<ImageUnpacked, DriverError> {
+            use sha2::Digest as _;
+            let memory = memory_of(self)?;
+            let bytes = memory.uploads.lock().remove(upload).unwrap_or_default();
+            if bytes.len() as u64 != size_bytes {
+                return Err(DriverError::refused(
+                    substrate_wire::IMAGE_SIZE_MISMATCH,
+                    "size",
+                    "size_bytes",
+                ));
+            }
+            let observed = format!("sha256:{}", hex::encode(sha2::Sha256::digest(&bytes)));
+            if observed != digest {
+                return Err(DriverError::refused(
+                    substrate_wire::IMAGE_DIGEST_MISMATCH,
+                    substrate_wire::image_digest_mismatch_message(&observed),
+                    "digest",
+                ));
+            }
+            let fresh = memory.trees.lock().insert(observed.clone());
+            Ok(ImageUnpacked {
+                digest: observed,
+                entries: fresh.then_some(2),
+                unpacked_bytes: fresh.then_some(8),
+            })
+        }
+
+        fn image_upload_abort(&self, upload: &str) {
+            if let Ok(memory) = memory_of(self) {
+                memory.uploads.lock().remove(upload);
+            }
+        }
+
+        async fn image_delete(&self, digest: &str) -> Result<(), DriverError> {
+            let memory = memory_of(self)?;
+            if memory.held.lock().contains(digest) {
+                return Err(DriverError {
+                    class: DriverErrorClass::Conflict,
+                    code: substrate_wire::IMAGE_IN_USE,
+                    message: "A live run holds the image.".to_owned(),
+                    address: Some("image".to_owned()),
+                    retriable: false,
+                });
+            }
+            memory.trees.lock().remove(digest);
+            Ok(())
+        }
+
+        async fn start_exec_on_image(
+            &self,
+            _id: &str,
+            _workspace_root_name: &str,
+            _git_roots: &[substrate_host::GitRootBinding],
+            _input: &ExecStartInput,
+            image: &str,
+        ) -> DispatchOutcome<ExecObservation> {
+            if let Ok(memory) = memory_of(self) {
+                memory.dispatched.lock().push(image.to_owned());
+            }
+            DispatchOutcome::NotDispatched(DriverError::unserved(
+                "test.dispatched-on-image",
+                image,
+                "image",
+            ))
         }
 
         async fn shutdown(&self) -> Result<(), DriverError> {

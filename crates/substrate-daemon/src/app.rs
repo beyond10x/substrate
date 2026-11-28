@@ -19,6 +19,7 @@ mod events;
 mod execs;
 mod git_roots;
 mod health;
+mod images;
 mod metrics;
 mod operations;
 mod private_paths;

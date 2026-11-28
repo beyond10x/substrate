@@ -90,6 +90,7 @@ impl GitRootFixtureDriver {
             observed_at: Utc::now(),
             requested: input.sandbox.clone(),
             applied: Some(AppliedConfinement {
+                image: None,
                 requires: None,
                 writable_roots,
                 workspace_access: substrate_wire::WorkspaceAccess::ReadWrite,

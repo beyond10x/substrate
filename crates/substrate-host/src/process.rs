@@ -2080,6 +2080,11 @@ impl ProcessRuntime {
 
         let applied_capsule = capsule.as_ref().map(|value| value.applied.clone());
         let applied = AppliedConfinement {
+            // ADR 0055 decision 8: the digest of the tree the run is bound on, as the store
+            // observed it.
+            image: image_hold.as_ref().map(|hold| substrate_wire::ImageRef {
+                digest: hold.digest(),
+            }),
             requires: input.sandbox.requires.clone(),
             writable_roots: applied_writable_roots,
             capability_snapshot: self.capability.snapshot.clone(),
@@ -6097,6 +6102,7 @@ mod tests {
                 signal: None,
             });
             observation.resource.applied = Some(substrate_wire::AppliedConfinement {
+                image: None,
                 requires: None,
                 writable_roots: Vec::new(),
                 capability_snapshot: format!("sha256:{}", "7".repeat(64)),
@@ -6777,6 +6783,7 @@ mod tests {
         };
         let runtime = ProcessRuntime::new(config, capability).expect("runtime");
         let input = ExecStartInput {
+            image: None,
             writable_roots: Vec::new(),
             read_only_roots: Vec::new(),
             read_only_files: Vec::new(),
@@ -7097,6 +7104,7 @@ mod tests {
         config.bubblewrap = std::env::current_exe().expect("test executable");
         let runtime = ProcessRuntime::new(config, capability).unwrap();
         let input = ExecStartInput {
+            image: None,
             writable_roots: Vec::new(),
             read_only_roots: Vec::new(),
             read_only_files: Vec::new(),
@@ -7384,6 +7392,7 @@ mod tests {
 
     fn pty_exec_input(snapshot: &str) -> ExecStartInput {
         ExecStartInput {
+            image: None,
             writable_roots: Vec::new(),
             read_only_roots: Vec::new(),
             read_only_files: Vec::new(),
@@ -11420,6 +11429,7 @@ mod adversary_unknown_exec_retry {
 
     fn input(snapshot: &str, argv: &[&str]) -> ExecStartInput {
         ExecStartInput {
+            image: None,
             writable_roots: Vec::new(),
             read_only_roots: Vec::new(),
             read_only_files: Vec::new(),

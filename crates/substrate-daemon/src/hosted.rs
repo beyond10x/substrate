@@ -495,7 +495,13 @@ pub(crate) fn required_scope(path: &str) -> Option<&'static str> {
         Some("observe")
     } else if path.starts_with("/v1/workspaces") || path.starts_with("/v2/workspaces") {
         Some("workspaces")
-    } else if path.starts_with("/v1/execs") || path.starts_with("/v1/sessions") {
+    // ADR 0055: an image is an input only to an exec or session start, so its routes are under
+    // the scope that admits those starts.
+    } else if path.starts_with("/v1/execs")
+        || path.starts_with("/v1/sessions")
+        || path == "/v1/images"
+        || path.starts_with("/v1/images/")
+    {
         Some("exec")
     } else if path.starts_with("/v1/processes") {
         Some("process")
@@ -645,6 +651,9 @@ mod tests {
             ("/v2/workspaces/ws_test/tree", Some("workspaces")),
             ("/v1/execs", Some("exec")),
             ("/v1/sessions/ses_test/attach", Some("exec")),
+            ("/v1/images", Some("exec")),
+            ("/v1/images/sha256:0/chunks", Some("exec")),
+            ("/v1/imagesx", None),
             ("/v1/processes", Some("process")),
             ("/v1/processes/stop", Some("process")),
             ("/v1/processes/proc_test/logs", Some("process")),

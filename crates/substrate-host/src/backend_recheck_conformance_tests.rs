@@ -117,6 +117,7 @@ fn runtime(host: &Host, configured_backend: &Path) -> ProcessRuntime {
 
 fn input() -> ExecStartInput {
     ExecStartInput {
+        image: None,
         writable_roots: Vec::new(),
         read_only_roots: Vec::new(),
         read_only_files: Vec::new(),

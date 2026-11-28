@@ -1590,6 +1590,7 @@ impl PipeSessionBuilder {
         }
         let (aperture, apertures) = aperture_selection(self.apertures);
         let exec = substrate_wire::ExecStartInput {
+            image: None,
             writable_roots: self.writable_roots,
             workspace: self.workspace.observed.id.clone(),
             argv: self.argv,
@@ -2086,6 +2087,7 @@ impl CommandBuilder {
         let capability_snapshot = self.client.machine().capability_snapshot;
         let (aperture, apertures) = aperture_selection(self.apertures);
         let input = substrate_wire::ExecStartInput {
+            image: None,
             writable_roots: self.writable_roots,
             workspace: self.workspace_id,
             argv: self.argv,
@@ -2793,6 +2795,7 @@ mod tests {
     #[test]
     fn command_bytes_do_not_claim_unadvertised_additions() {
         let input = substrate_wire::ExecStartInput {
+            image: None,
             writable_roots: Vec::new(),
             workspace: "ws_example".to_owned(),
             argv: vec!["/usr/bin/true".to_owned()],

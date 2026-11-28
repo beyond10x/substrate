@@ -13,6 +13,7 @@ mod backend;
 mod events;
 mod execs;
 mod host_processes;
+mod images;
 mod leases;
 mod operations;
 mod process_events;
@@ -43,6 +44,7 @@ pub use host_processes::{
     HostProcessRefusal, HostProcessRenewal, HostProcessStartReservation, HostProcessState,
     HostProcessStopReservation, HostProcessTransition, NewHostProcess,
 };
+pub use images::{ImageCounts, ImageRecord, StaleImage};
 pub use leases::{ExpiredLease, LeaseClock, LeaseResource, NewLease};
 pub use operations::{
     NewOperation, OperationCapacity, Reservation, ResourceCapacity, StoredAnswer,
@@ -66,8 +68,8 @@ pub use workspaces::{
 /// The schema version this binary opens: stamped into the database's `user_version` once every
 /// migration has run, and compared by the daemon's readiness check (ADR 0045).
 ///
-/// 2 adds the `backend_objects` table (design 34 § 4).
-pub const SCHEMA_VERSION: i64 = 2;
+/// 2 adds the `backend_objects` table (design 34 § 4); 3 adds the `images` table (ADR 0055).
+pub const SCHEMA_VERSION: i64 = 3;
 
 pub const DEFAULT_OPERATION_SUBJECT_MAX_ROWS: u64 = OPERATION_LEDGER_SUBJECT_MAX_ROWS;
 
@@ -250,10 +252,10 @@ pub enum StoreError {
     BackendObjectShape,
 }
 
-fn to_u64(value: i64) -> Result<u64, StoreError> {
+pub(crate) fn to_u64(value: i64) -> Result<u64, StoreError> {
     u64::try_from(value).map_err(|_| StoreError::IntegerRange)
 }
 
-fn to_i64(value: u64) -> Result<i64, StoreError> {
+pub(crate) fn to_i64(value: u64) -> Result<i64, StoreError> {
     i64::try_from(value).map_err(|_| StoreError::IntegerRange)
 }

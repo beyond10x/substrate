@@ -267,6 +267,8 @@ pub struct App {
     workspace_recovery: Mutex<()>,
     provisional_recovery: Mutex<()>,
     workspace_locks: WorkspaceLockDomains,
+    /// The lock stripes of the image routes, one per digest of the deployment (ADR 0055).
+    pub(super) image_locks: super::images::ImageLocks,
     maintenance_nudge: Notify,
     /// Claimed sessions whose containment kill is unproven, retried by `contain_pending`.
     pub(super) containments: PendingContainments,
@@ -421,6 +423,7 @@ impl App {
             workspace_recovery: Mutex::new(()),
             provisional_recovery: Mutex::new(()),
             workspace_locks: WorkspaceLockDomains::default(),
+            image_locks: super::images::ImageLocks::default(),
             maintenance_nudge: Notify::new(),
             containments: PendingContainments::default(),
             blocking_store_slots: Arc::new(Semaphore::new(16)),
@@ -560,6 +563,7 @@ impl App {
             .await;
         self.reconcile_provisional_resources().await;
         self.persist_completed_execs().await;
+        self.sweep_stale_images().await;
         // An exec recorded `unknown` because the driver could not prove its cgroup empty may
         // still hold processes, and acknowledging it above did not end them. Every round kills
         // those trees again, before any early return below, so none waits for a restart. Its

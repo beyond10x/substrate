@@ -298,6 +298,7 @@ struct Arguments {
             "writable_roots",
             "ca_bundle",
             "exec_gate",
+            "image_store",
         ]
     )]
     kubernetes_config: Option<PathBuf>,
@@ -447,6 +448,16 @@ struct Arguments {
     /// starts without the lists and its snapshot says why.
     #[arg(long, value_name = "PATH")]
     exec_gate: Option<PathBuf>,
+
+    /// The directory of the image store, which receives root filesystem archives and holds their
+    /// unpacked trees (ADR 0055 decision 6).
+    ///
+    /// Absent, the `image.archive` fact is absent and every image create and every start that
+    /// names an image is refused. The directory must be owned by the daemon's uid with no group
+    /// or other permission, and empty or a store this daemon made; otherwise the daemon starts
+    /// without the fact.
+    #[arg(long, value_name = "DIRECTORY")]
+    image_store: Option<PathBuf>,
 
     /// Trust a delegated-context signer as `kid=issuer=base64url-public-key` (repeatable). ADR 0011.
     ///
@@ -646,6 +657,7 @@ impl From<Arguments> for DaemonConfig {
             writable_roots: arguments.writable_roots,
             ca_bundle: arguments.ca_bundle,
             exec_gate: arguments.exec_gate,
+            image_store: arguments.image_store,
             delegated_context_keys: arguments.delegated_context_keys,
             require_delegated_context: arguments.require_delegated_context,
             tcp,
@@ -744,6 +756,24 @@ mod tests {
         assert_eq!(
             super::DaemonConfig::from(named).exec_gate,
             Some(std::path::PathBuf::from("/usr/libexec/substrate-exec-gate"))
+        );
+    }
+
+    /// ADR 0055 decision 6: no `--image-store` names no store, and no environment variable names
+    /// one; a given directory reaches the host configuration unchanged.
+    #[test]
+    fn image_store_is_absent_by_default_and_reaches_the_host_configuration() {
+        let default = Arguments::try_parse_from(REQUIRED).expect("default arguments");
+        assert_eq!(super::DaemonConfig::from(default).image_store, None);
+        let named = Arguments::try_parse_from(
+            REQUIRED
+                .into_iter()
+                .chain(["--image-store", "/var/lib/substrate/images"]),
+        )
+        .expect("a store");
+        assert_eq!(
+            super::DaemonConfig::from(named).image_store,
+            Some(std::path::PathBuf::from("/var/lib/substrate/images"))
         );
     }
 
@@ -901,6 +931,7 @@ mod tests {
             ["--writable-root", "cache=/srv/cache"],
             ["--ca-bundle", "/etc/ca.pem"],
             ["--exec-gate", "/usr/libexec/substrate-exec-gate"],
+            ["--image-store", "/var/lib/substrate/images"],
         ] {
             let refused = Arguments::try_parse_from(KUBERNETES.into_iter().chain(host_only))
                 .and_then(Arguments::validated);

@@ -15,8 +15,9 @@
 //!
 //! The host driver runs a confined exec or raw-pipe session on a published tree ([`view`]):
 //! [`crate::Driver::start_exec_on_image`] holds the tree for the run's lifetime and binds its
-//! top-level entries in place of the host's system paths. No daemon route, wire member or fact
-//! uses this module yet: the wire of slice 1 is its own change (design 38 § 3.6).
+//! top-level entries in place of the host's system paths. The daemon's image routes reach the
+//! store through the `Driver` port (`image_port`), and the fact `image.archive` is published
+//! exactly where the store opened and a throwaway run on an image held (ADR 0055 decision 8).
 
 mod store;
 mod tar;
@@ -41,18 +42,21 @@ use std::fmt;
 pub use store::{ImageHold, ImageStore, ImageTree, ImageUpload, UnpackSummary};
 
 /// The most archive bytes one image may have: design 01 § 10's ceiling (design 38 § 3.3).
-pub const MAX_IMAGE_ARCHIVE_BYTES: u64 = 104_857_600;
+pub const MAX_IMAGE_ARCHIVE_BYTES: u64 = substrate_wire::MAX_IMAGE_ARCHIVE_BYTES;
 /// The most bytes one archive may inflate to, counted while inflating (design 38 § 3.3).
-pub const MAX_IMAGE_UNPACKED_BYTES: u64 = 1_073_741_824;
+pub const MAX_IMAGE_UNPACKED_BYTES: u64 = substrate_wire::MAX_IMAGE_UNPACKED_BYTES;
 /// The most entries one archive may create, a directory the unpack makes for an entry beneath
 /// it counted as one (design 38 § 3.3).
-pub const MAX_IMAGE_ENTRIES: u64 = 65_536;
+pub const MAX_IMAGE_ENTRIES: u64 = substrate_wire::MAX_IMAGE_ENTRIES;
 /// The longest path of an entry, in bytes (design 38 § 3.3).
 pub const MAX_IMAGE_PATH_BYTES: usize = 4_095;
+const _: () = assert!(MAX_IMAGE_PATH_BYTES as u64 == substrate_wire::MAX_IMAGE_PATH_BYTES);
 /// The longest component of an entry's path, in bytes (design 38 § 3.3).
 pub const MAX_IMAGE_PATH_COMPONENT_BYTES: usize = 255;
 /// The longest target text of a symbolic link, in bytes (design 38 § 3.3).
 pub const MAX_IMAGE_LINK_TARGET_BYTES: usize = 4_095;
+const _: () =
+    assert!(MAX_IMAGE_LINK_TARGET_BYTES as u64 == substrate_wire::MAX_IMAGE_LINK_TARGET_BYTES);
 /// The most bytes of paths an unpack keeps for the directories it made, whose modes it sets
 /// once every entry is in. It bounds the memory one unpack holds (design 38 § 3.3 names no
 /// such bound; the three it names allow about 268 MB of such paths).

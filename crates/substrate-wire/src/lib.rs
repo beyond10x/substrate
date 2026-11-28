@@ -217,6 +217,73 @@ pub const MAX_LOCAL_ENDPOINT_KEY_BYTES: usize = 64;
 /// What a local endpoint's `destination` begins with, in the fact and the applied aperture: the
 /// declared port follows (ADR 0054 decisions 7 and 8). No host path is ever published.
 pub const LOCAL_ENDPOINT_DESTINATION_PREFIX: &str = "local:";
+/// An image's digest is not `sha256:` and 64 lower-case hex digits (ADR 0055 decision 8).
+pub const IMAGE_DIGEST_INVALID: &str = "image.digest-invalid";
+/// The `image.archive` fact is absent, so no image is received and no start names one (ADR 0055
+/// decisions 6 and 8).
+pub const IMAGE_ARCHIVE_UNSERVED: &str = "image.archive-unserved";
+/// A chunk whose `offset` is not the number of bytes the image received, or a chunk of an image
+/// that is no longer receiving (ADR 0055 decision 2).
+pub const IMAGE_CHUNK_OUT_OF_ORDER: &str = "image.chunk-out-of-order";
+/// The bytes received are not the `size_bytes` the create declared: fewer at completion, or a
+/// chunk that would pass them (ADR 0055 decision 3).
+pub const IMAGE_SIZE_MISMATCH: &str = "image.size-mismatch";
+/// The sha256 of the bytes received is not the digest the create named; the refusal states the
+/// observed digest, and the record and the staging file are gone (ADR 0055 decision 3).
+pub const IMAGE_DIGEST_MISMATCH: &str = "image.digest-mismatch";
+/// A malformed tar or gzip stream (ADR 0055 decision 4).
+pub const IMAGE_ARCHIVE_INVALID: &str = "image.archive-invalid";
+/// An entry the unpack does not create: a refused kind or path, a link beneath a link, a hard link
+/// to anything but a regular file of the same archive (ADR 0055 decision 4).
+pub const IMAGE_ENTRY_REFUSED: &str = "image.entry-refused";
+/// The archive passes a bound of the `image.archive` fact: its bytes, the bytes it inflates to or
+/// its entries (ADR 0055 decision 4).
+pub const IMAGE_ARCHIVE_LIMIT: &str = "image.archive-limit";
+/// The subject already receives [`MAX_RECEIVING_IMAGES_PER_SUBJECT`] images (ADR 0055 decision 6).
+pub const IMAGE_LIMIT: &str = "image.limit";
+/// The store already holds [`MAX_IMAGES`] trees (ADR 0055 decision 6).
+pub const IMAGE_STORE_FULL: &str = "image.store-full";
+/// No image of this digest is a record of the requesting subject (ADR 0055 decision 1).
+pub const IMAGE_NOT_FOUND: &str = "image.not-found";
+/// A delete of an image a live run holds (ADR 0055 decision 6).
+pub const IMAGE_IN_USE: &str = "image.in-use";
+/// A mount the start asks for beneath an image entry that the image does not hold (ADR 0055
+/// decision 7).
+pub const IMAGE_MOUNT_TARGET_ABSENT: &str = "image.mount-target-absent";
+/// A start on an image whose `env.set` carries `PWD` (ADR 0055 decision 7).
+pub const IMAGE_ENV_PWD_UNSERVED: &str = "image.env-pwd-unserved";
+/// A start on an image that carries an executable list (ADR 0055 decision 7).
+pub const IMAGE_EXEC_LISTS_UNSERVED: &str = "image.exec-lists-unserved";
+/// A start on an image whose tree has more than [`MAX_IMAGE_VIEW_ENTRIES`] top-level entries, each
+/// of which the run's view binds by its own descriptor.
+pub const IMAGE_VIEW_ENTRIES_EXCEEDED: &str = "image.view-entries-exceeded";
+/// The capability fact of ADR 0055 decision 8.
+pub const IMAGE_ARCHIVE_FACT: &str = "image.archive";
+/// What every image digest begins with; 64 lower-case hex digits follow.
+pub const IMAGE_DIGEST_PREFIX: &str = "sha256:";
+/// The most archive bytes one `images.chunk` carries, before base64: the figure of
+/// [`MAX_FILE_BYTES`] (ADR 0055 decision 2).
+pub const MAX_IMAGE_CHUNK_BYTES: u64 = 1_048_576;
+/// The most archive bytes one image may have: design 01 § 10's ceiling (ADR 0055 decision 4). A
+/// deployment may lower it; the fact states the effective value.
+pub const MAX_IMAGE_ARCHIVE_BYTES: u64 = 104_857_600;
+/// The most bytes one archive may inflate to, counted while inflating (ADR 0055 decision 4).
+pub const MAX_IMAGE_UNPACKED_BYTES: u64 = 1_073_741_824;
+/// The most entries one archive may create (ADR 0055 decision 4).
+pub const MAX_IMAGE_ENTRIES: u64 = 65_536;
+/// The longest path of an archive entry, in bytes (ADR 0055 decision 4).
+pub const MAX_IMAGE_PATH_BYTES: u64 = 4_095;
+/// The longest target text of a symbolic link in an archive, in bytes (ADR 0055 decision 4).
+pub const MAX_IMAGE_LINK_TARGET_BYTES: u64 = 4_095;
+/// How long an image may stay `receiving` before it is removed with its staging file (ADR 0055
+/// decision 6).
+pub const IMAGE_RECEIVE_TTL_MS: u64 = 900_000;
+/// The most images one subject may be receiving at once (ADR 0055 decision 6).
+pub const MAX_RECEIVING_IMAGES_PER_SUBJECT: u64 = 4;
+/// The most trees the store holds (ADR 0055 decision 6).
+pub const MAX_IMAGES: u64 = 64;
+/// The most top-level entries the view of a run on an image binds.
+pub const MAX_IMAGE_VIEW_ENTRIES: u64 = 256;
 /// How many host directories one start may declare read-only (ADR 0010, amended 2026-11-20).
 ///
 /// Small on purpose. A closure that needs many roots is a closure that should be assembled rather
@@ -1961,6 +2028,10 @@ pub struct AppliedConfinement {
     /// (design 37 § 4).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exec_denied_paths: Vec<String>,
+    /// The image the run was bound on, the digest the store observed (ADR 0055 decision 8).
+    /// Present exactly when the start named one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<ImageRef>,
 }
 
 /// A writable mount outside `/workspace` a start asks for (ADR 0038), a closed union of two kinds.
@@ -2352,6 +2423,11 @@ pub struct ExecStartInput {
     /// unchanged start hashes as it did under `0.21.0`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub writable_roots: Vec<WritableRoot>,
+    /// The image whose unpacked tree the run sees in place of the host's system paths (ADR 0055
+    /// decision 7), named by its digest. Skipped when absent, so an unchanged start hashes as it
+    /// did under `0.30.0`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<ImageRef>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -2607,6 +2683,20 @@ impl Event {
             "snapshot.created" | "snapshot.refused" => {
                 self.resource_kind == "snapshot" && control_cause
             }
+            // ADR 0055 decision 8: an image completed, carrying its record, and an image deleted,
+            // carrying its absence; each names the image by its digest.
+            "image.created" => {
+                self.resource_kind == "image"
+                    && operation_cause
+                    && serde_json::from_value::<Image>(self.observation.clone())
+                        .is_ok_and(|image| image.digest == self.resource)
+            }
+            "image.deleted" => {
+                self.resource_kind == "image"
+                    && operation_cause
+                    && serde_json::from_value::<ImageAbsence>(self.observation.clone())
+                        .is_ok_and(|absence| absence.digest == self.resource)
+            }
             // ADR 0036 S12: the seven host-process lifecycle variants.
             transition if PROCESS_EVENT_TRANSITIONS.contains(&transition) => {
                 self.resource_kind == "process"
@@ -2750,6 +2840,14 @@ fn root_name_unchecked<'de, D: serde::Deserializer<'de>>(
 ) -> Result<RootName, D::Error> {
     String::deserialize(deserializer).map(RootName)
 }
+
+// The image family of ADR 0055, written by hand: no ESS projection declares it.
+mod image_types;
+pub use image_types::{
+    IMAGE_REFUSALS, Image, ImageAbsence, ImageArchiveFacts, ImageChunkInput, ImageChunkResult,
+    ImageCreateInput, ImageList, ImageRef, ImageRefusal, ImageState, image_digest_mismatch_message,
+    image_refusal, valid_image_digest,
+};
 
 // The root-name set and the workspace origin are generated from spec/workspaces, not transcribed
 // (ADR 0035). The ESS 0.81.0 decoder checks the root name's alphabet and length bound but not
@@ -4835,6 +4933,18 @@ pub struct CapabilityFacts {
         skip_serializing_if = "Option::is_none"
     )]
     pub process_host: Option<bool>,
+    /// The bounds this daemon receives and unpacks an image archive within ([`IMAGE_ARCHIVE_FACT`],
+    /// ADR 0055 decision 8).
+    ///
+    /// Published **only** after the open proved the store directory, `openat2` beneath it and a
+    /// throwaway run on an image; absent otherwise, which refuses every image route and every
+    /// start that names an image `image.archive-unserved` (invariant 3).
+    #[serde(
+        rename = "image.archive",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub image_archive: Option<ImageArchiveFacts>,
 }
 
 /// The value `operation.result-max-json-bytes` reads with from a machine that does not state it.
@@ -4910,6 +5020,7 @@ impl Default for CapabilityFacts {
             sessions_unrecorded: None,
             snapshot_provenance_events: None,
             process_host: None,
+            image_archive: None,
         }
     }
 }

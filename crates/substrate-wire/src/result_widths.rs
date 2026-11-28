@@ -330,6 +330,9 @@ fn widest_applied(input: &ExecStartInput) -> AppliedConfinement {
     let digest = digest_name();
     let apertures = selected_apertures(input).min(bound(MAX_EGRESS_APERTURES));
     AppliedConfinement {
+        // ADR 0055 decision 8: the digest the run was bound on, which only a valid digest the
+        // start named reaches.
+        image: input.image.clone(),
         // The snapshot the start names or the name of a digest, whichever is wider.
         capability_snapshot: if json_bytes(&input.sandbox.capability_snapshot) > json_bytes(&digest)
         {

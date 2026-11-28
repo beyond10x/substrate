@@ -472,6 +472,7 @@ fn lane() -> Result<Lane, String> {
 
 fn exec_input(snapshot: &str, wait: bool) -> ExecStartInput {
     ExecStartInput {
+        image: None,
         writable_roots: Vec::new(),
         read_only_roots: Vec::new(),
         read_only_files: Vec::new(),

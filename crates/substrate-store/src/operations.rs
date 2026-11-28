@@ -375,6 +375,48 @@ impl Store {
         exec: Option<&StoredExec>,
         lease: Option<(&str, &str, &NewLease)>,
     ) -> Result<(), StoreError> {
+        self.complete_with(
+            scope,
+            operation,
+            terminal_at,
+            status,
+            resource_id,
+            None,
+            outcome,
+            |transaction| {
+                if let Some((root_name, resource)) = workspace {
+                    upsert_workspace(transaction, scope, root_name, resource)?;
+                }
+                if let Some(resource) = exec {
+                    upsert_exec(transaction, scope, resource)?;
+                }
+                if let Some((kind, id, lease)) = lease {
+                    upsert_lease(transaction, scope, kind, id, lease, operation)?;
+                }
+                Ok(())
+            },
+        )
+    }
+
+    /// Completes `operation` and, in the same transaction, runs `effect`: a resource row the
+    /// outcome writes or removes commits with the outcome or not at all.
+    ///
+    /// The success's event names `event_resource` when given, else `resource_id`: an image's
+    /// digest (71 bytes) is over `MAX_RESOURCE_ID_CHARS`, which the ledger's terminal headroom
+    /// counts a row's resource at, so an image operation's row names none and its event names
+    /// the digest (ADR 0055 decision 8).
+    #[allow(clippy::too_many_arguments)] // One atomic operation/resource terminal boundary.
+    pub(crate) fn complete_with(
+        &self,
+        scope: &Scope,
+        operation: &str,
+        terminal_at: &str,
+        status: u16,
+        resource_id: Option<&str>,
+        event_resource: Option<&str>,
+        outcome: &OperationOutcome,
+        effect: impl FnOnce(&Connection) -> Result<(), StoreError>,
+    ) -> Result<(), StoreError> {
         let recorded;
         let (outcome, status, recorded_result) = match outcome {
             OperationOutcome::Success { result } => {
@@ -405,22 +447,14 @@ impl Store {
             return Err(StoreError::NotAccepted(operation.to_owned()));
         }
         finalize_operation_accounting(&transaction, self.config, scope, operation)?;
-        if let Some((root_name, resource)) = workspace {
-            upsert_workspace(&transaction, scope, root_name, resource)?;
-        }
-        if let Some(resource) = exec {
-            upsert_exec(&transaction, scope, resource)?;
-        }
-        if let Some((kind, id, lease)) = lease {
-            upsert_lease(&transaction, scope, kind, id, lease, operation)?;
-        }
+        effect(&transaction)?;
         let (actor, principal, operation_kind) =
             operation_identity_full(&transaction, scope, operation)?;
         // The success's event, written whether or not its result was recorded; an error the
         // caller completes with has none.
         let recorded = match recorded_result {
             Some(result) => vec![CompletionEvent {
-                resource: resource_id.unwrap_or(operation),
+                resource: event_resource.or(resource_id).unwrap_or(operation),
                 resource_kind: operation_resource_kind(&operation_kind),
                 transition: success_transition(&operation_kind),
                 observation: Some(result.clone()),
@@ -890,6 +924,8 @@ pub(crate) fn operation_resource_kind(operation_kind: &str) -> &str {
         "session"
     } else if operation_kind.starts_with("reconciliation.") {
         "snapshot"
+    } else if operation_kind.starts_with("images.") {
+        "image"
     } else {
         "operation"
     }
@@ -911,6 +947,9 @@ pub(crate) fn success_transition(operation_kind: &str) -> &'static str {
         "session.lease.renew" => "session.lease-renewed",
         "session.retire" => "session.retired",
         "reconciliation.snapshot.create" => "snapshot.created",
+        // ADR 0055 decision 8: a completed image carries its record, a deleted one its absence.
+        "images.complete" => "image.created",
+        "images.delete" => "image.deleted",
         _ => "operation.terminal",
     }
 }

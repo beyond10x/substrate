@@ -486,6 +486,7 @@ pub(super) fn validate_exec_input(
             false,
         ));
     }
+    check_image(&facts, input, mutation, request_id)?;
     check_exec_lists(&facts, &input.sandbox, mutation, request_id)?;
     check_confinement_requires(&facts, &input.sandbox, mutation, request_id)?;
     check_egress_aperture(
@@ -671,6 +672,66 @@ fn check_exec_lists(
         Some(address),
         false,
     ))
+}
+
+/// The refusals of a start that names an image (ADR 0055 decisions 7 and 8), in the host
+/// driver's order: the digest's form (the lexical rule, before the fact), the `image.archive`
+/// fact, an executable list, and `PWD` in `env.set`. Answered after `exec.capability-stale` and
+/// before the executable lists' own checks, for every driver; the caller records each as refused
+/// before any dispatch. A session start reaches this through the exec it embeds.
+fn check_image(
+    facts: &substrate_wire::CapabilityFacts,
+    input: &ExecStartInput,
+    mutation: &BoundMutation<ExecStartInput>,
+    request_id: &str,
+) -> Result<(), Response> {
+    let Some(image) = input.image.as_ref() else {
+        return Ok(());
+    };
+    let sandbox = &input.sandbox;
+    let refusal = if !substrate_wire::valid_image_digest(&image.digest) {
+        Some((substrate_wire::IMAGE_DIGEST_INVALID, "image"))
+    } else if facts.image_archive.is_none() {
+        Some((substrate_wire::IMAGE_ARCHIVE_UNSERVED, "image"))
+    } else if sandbox.exec_subpaths.is_some() || !sandbox.exec_denied_paths.is_empty() {
+        Some((substrate_wire::IMAGE_EXEC_LISTS_UNSERVED, "image"))
+    } else if input.env.set.contains_key("PWD") {
+        Some((substrate_wire::IMAGE_ENV_PWD_UNSERVED, "env.set"))
+    } else {
+        None
+    };
+    match refusal {
+        None => Ok(()),
+        Some((code, address)) => Err(image_failure(
+            request_id,
+            Some(&mutation.op),
+            code,
+            None,
+            address,
+        )),
+    }
+}
+
+/// An image refusal as the wire crate's table states it: its status, class and fixed message,
+/// or `message` where the row has none.
+pub(super) fn image_failure(
+    request_id: &str,
+    operation: Option<&str>,
+    code: &str,
+    message: Option<&str>,
+    address: &str,
+) -> Response {
+    let row = substrate_wire::image_refusal(code).expect("the wire crate publishes the row");
+    failure(
+        StatusCode::from_u16(row.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+        request_id,
+        operation,
+        row.class,
+        row.code,
+        message.or(row.message).unwrap_or(row.code),
+        Some(address),
+        false,
+    )
 }
 
 /// A row of design 37 § 6 the daemon answers with its fixed message at its one address (rows 2

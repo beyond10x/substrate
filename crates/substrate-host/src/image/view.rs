@@ -33,21 +33,22 @@ use crate::DriverError;
 /// The most top-level entries an image view binds: each is one descriptor bubblewrap inherits.
 /// A tree with more is refused [`IMAGE_VIEW_ENTRIES_EXCEEDED`] before anything is dispatched.
 pub const MAX_IMAGE_VIEW_ENTRIES: usize = 256;
+const _: () = assert!(MAX_IMAGE_VIEW_ENTRIES as u64 == substrate_wire::MAX_IMAGE_VIEW_ENTRIES);
 
 /// The tree's fact is absent, so no start names an image (ADR 0055 decision 8).
-pub const IMAGE_ARCHIVE_UNSERVED: &str = "image.archive-unserved";
+pub const IMAGE_ARCHIVE_UNSERVED: &str = substrate_wire::IMAGE_ARCHIVE_UNSERVED;
 /// The digest is not `sha256:` and 64 lower-case hex (ADR 0055 decision 8).
-pub const IMAGE_DIGEST_INVALID: &str = "image.digest-invalid";
+pub const IMAGE_DIGEST_INVALID: &str = substrate_wire::IMAGE_DIGEST_INVALID;
 /// The store holds no tree of the digest (ADR 0055 decision 8).
-pub const IMAGE_NOT_FOUND: &str = "image.not-found";
+pub const IMAGE_NOT_FOUND: &str = substrate_wire::IMAGE_NOT_FOUND;
 /// A mount target beneath a tree entry that the tree does not hold (ADR 0055 decision 7).
-pub const IMAGE_MOUNT_TARGET_ABSENT: &str = "image.mount-target-absent";
+pub const IMAGE_MOUNT_TARGET_ABSENT: &str = substrate_wire::IMAGE_MOUNT_TARGET_ABSENT;
 /// A start on an image whose `env.set` carries `PWD` (ADR 0055 decision 7).
-pub const IMAGE_ENV_PWD_UNSERVED: &str = "image.env-pwd-unserved";
+pub const IMAGE_ENV_PWD_UNSERVED: &str = substrate_wire::IMAGE_ENV_PWD_UNSERVED;
 /// A start on an image that carries an executable list (ADR 0055 decision 7).
-pub const IMAGE_EXEC_LISTS_UNSERVED: &str = "image.exec-lists-unserved";
+pub const IMAGE_EXEC_LISTS_UNSERVED: &str = substrate_wire::IMAGE_EXEC_LISTS_UNSERVED;
 /// A tree with more than [`MAX_IMAGE_VIEW_ENTRIES`] top-level entries.
-pub const IMAGE_VIEW_ENTRIES_EXCEEDED: &str = "image.view-entries-exceeded";
+pub const IMAGE_VIEW_ENTRIES_EXCEEDED: &str = substrate_wire::IMAGE_VIEW_ENTRIES_EXCEEDED;
 
 /// The address every image refusal of a start names.
 pub(crate) const ADDRESS: &str = "image";

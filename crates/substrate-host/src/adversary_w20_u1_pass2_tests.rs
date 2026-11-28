@@ -104,6 +104,7 @@ fn runtime(host: &Host) -> ProcessRuntime {
 
 fn input(workspace: &str, access: WorkspaceAccess) -> ExecStartInput {
     ExecStartInput {
+        image: None,
         writable_roots: Vec::new(),
         read_only_roots: Vec::new(),
         read_only_files: Vec::new(),
