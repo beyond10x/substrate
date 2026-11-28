@@ -700,6 +700,47 @@ fn list(
     Ok(names)
 }
 
+/// Why [`list_names`] answered no listing.
+pub(super) enum Listing {
+    /// The directory holds more entries than the limit.
+    TooMany,
+    Failed(std::io::Error),
+}
+
+/// The names of the entries of `directory`, at most `limit`, in the order the directory lists
+/// them. A run's view reads a published tree's top level through it (`super::view`).
+pub(super) fn list_names(directory: BorrowedFd<'_>, limit: usize) -> Result<Vec<CString>, Listing> {
+    let scan = openat2_beneath(directory, c".", DIRECTORY_FLAGS, 0).map_err(Listing::Failed)?;
+    let raw = scan.into_raw_fd();
+    // SAFETY: ownership of the fresh descriptor transfers to the stream.
+    let stream = unsafe { libc::fdopendir(raw) };
+    if stream.is_null() {
+        let error = std::io::Error::last_os_error();
+        // SAFETY: fdopendir did not take the descriptor on failure.
+        drop(unsafe { OwnedFd::from_raw_fd(raw) });
+        return Err(Listing::Failed(error));
+    }
+    let stream = DirectoryStream(stream);
+    let mut names = Vec::new();
+    loop {
+        // SAFETY: the stream is live for the guard's lifetime.
+        let entry = unsafe { libc::readdir(stream.0) };
+        if entry.is_null() {
+            break;
+        }
+        // SAFETY: readdir returns a dirent whose name is NUL-terminated.
+        let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
+        if matches!(name.to_bytes(), b"." | b"..") {
+            continue;
+        }
+        if names.len() == limit {
+            return Err(Listing::TooMany);
+        }
+        names.push(name.to_owned());
+    }
+    Ok(names)
+}
+
 struct DirectoryStream(*mut libc::DIR);
 
 impl Drop for DirectoryStream {
