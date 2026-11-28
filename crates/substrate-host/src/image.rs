@@ -13,17 +13,26 @@
 //! archive already unpacked. The tar reader is this module's own ([`tar`]), so no crate's path
 //! handling touches the file system; the inflate is `flate2` on its pure-Rust backend.
 //!
-//! No daemon route, wire member or fact uses this module yet: the wire of slice 1 is its own
-//! change (design 38 § 3.6).
+//! The host driver runs a confined exec or raw-pipe session on a published tree ([`view`]):
+//! [`crate::Driver::start_exec_on_image`] holds the tree for the run's lifetime and binds its
+//! top-level entries in place of the host's system paths. No daemon route, wire member or fact
+//! uses this module yet: the wire of slice 1 is its own change (design 38 § 3.6).
 
 mod store;
 mod tar;
 mod unpack;
+pub(crate) mod view;
+
+pub use view::{
+    IMAGE_ARCHIVE_UNSERVED, IMAGE_DIGEST_INVALID, IMAGE_ENV_PWD_UNSERVED,
+    IMAGE_EXEC_LISTS_UNSERVED, IMAGE_MOUNT_TARGET_ABSENT, IMAGE_NOT_FOUND,
+    IMAGE_VIEW_ENTRIES_EXCEEDED, MAX_IMAGE_VIEW_ENTRIES,
+};
 
 #[cfg(test)]
 mod security_tests;
 #[cfg(test)]
-mod test_archive;
+pub(crate) mod test_archive;
 #[cfg(test)]
 mod tests;
 

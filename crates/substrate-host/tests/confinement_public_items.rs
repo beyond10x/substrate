@@ -1485,18 +1485,18 @@ fn a_reexported_type_is_held_by_its_definition_in_its_own_crate() {
     );
     assert!(removed.is_empty(), "{removed:?}");
 
-    let last_field = "    pub exec_gate: Option<PathBuf>,\n}";
+    let last_field = "    pub image_store: Option<PathBuf>,\n}";
     let (added, removed) = edited(&[(
         "lib.rs",
         last_field,
-        "    pub exec_gate: Option<PathBuf>,\n    reserved: u64,\n}",
+        "    pub image_store: Option<PathBuf>,\n    reserved: u64,\n}",
     )]);
     assert_eq!(added, ["lib.rs: struct HostConfig > (private fields)"]);
     assert!(removed.is_empty(), "{removed:?}");
     let (added, removed) = edited(&[(
         "lib.rs",
         last_field,
-        "    pub exec_gate: Option<PathBuf>,\n    reserved: u64,\n    more: u64,\n}",
+        "    pub image_store: Option<PathBuf>,\n    reserved: u64,\n    more: u64,\n}",
     )]);
     assert_eq!(added, ["lib.rs: struct HostConfig > (private fields)"]);
     assert!(removed.is_empty(), "{removed:?}");

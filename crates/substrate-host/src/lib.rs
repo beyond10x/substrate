@@ -438,6 +438,47 @@ pub struct HostConfig {
     /// helper named here, such a path that does not exist yet has no place and refuses the open,
     /// `config.exec-gate-unserved` with the cause `path-unopenable`.
     pub exec_gate: Option<PathBuf>,
+    /// The directory of the image store (ADR 0055 decision 6), named by the operator. The driver
+    /// opens it as [`image::ImageStore::open`] does and then proves a run on an image in one
+    /// throwaway sandbox; only where both hold does a start that names an image run
+    /// ([`Driver::start_exec_on_image`]). A store that does not open, or a probe that fails,
+    /// opens the driver without images and writes one `warn` line; every start that names an
+    /// image is then refused `image.archive-unserved`. [`HostConfig::minimum`] sets `None`.
+    pub image_store: Option<PathBuf>,
+}
+
+/// The refusal of a start that names an image on a driver that runs nothing on one.
+fn image_unserved() -> DriverError {
+    DriverError::unserved(
+        // `image::IMAGE_ARCHIVE_UNSERVED`; the module is Linux-only and this default is not.
+        "image.archive-unserved",
+        "This driver did not prove a run on an image, so a start that names one is not started.",
+        "image",
+    )
+}
+
+/// Opens the configured image store and proves the image view in one throwaway sandbox; `None`,
+/// with one `warn` line naming why, where either fails or the confinement floor (`exec`) was not
+/// proved (ADR 0055 decisions 6 and 8).
+#[cfg(target_os = "linux")]
+fn open_images(config: &HostConfig, exec: bool) -> Option<image::ImageStore> {
+    let path = config.image_store.as_deref()?;
+    if !exec {
+        tracing::warn!("image view withheld: the confinement floor was not proved");
+        return None;
+    }
+    let store = match image::ImageStore::open(path, image::ImageLimits::default()) {
+        Ok(store) => store,
+        Err(error) => {
+            tracing::warn!(code = error.code(), %error, "image store withheld");
+            return None;
+        }
+    };
+    if !image::view::mechanism_is_provable(&config.bubblewrap) {
+        tracing::warn!("image view withheld: the throwaway image-view run did not hold");
+        return None;
+    }
+    Some(store)
 }
 
 /// The smallest `/tmp` an operator may set: one MiB (ADR 0049 decision 2).
@@ -615,6 +656,7 @@ impl HostConfig {
             writable_roots: Vec::new(),
             tmp_bytes: None,
             exec_gate: None,
+            image_store: None,
         }
     }
 
@@ -957,6 +999,36 @@ pub trait Driver: Send + Sync {
         }
     }
 
+    /// [`Self::start_exec_with_git_roots`] on the published tree `image`, `sha256:` and 64
+    /// lower-case hex digits, of the driver's image store (ADR 0055 decision 7). No wire member
+    /// carries it yet.
+    ///
+    /// A driver that runs nothing on an image refuses the start `image.archive-unserved` and
+    /// never starts it on its own view instead.
+    async fn start_exec_on_image(
+        &self,
+        _id: &str,
+        _workspace_root_name: &str,
+        _git_roots: &[GitRootBinding],
+        _input: &ExecStartInput,
+        _image: &str,
+    ) -> DispatchOutcome<ExecObservation> {
+        DispatchOutcome::NotDispatched(image_unserved())
+    }
+
+    /// [`Self::start_pipe_session_with_git_roots`] on the published tree `image`, as
+    /// [`Self::start_exec_on_image`].
+    async fn start_pipe_session_on_image(
+        &self,
+        _id: &str,
+        _workspace_root_name: &str,
+        _git_roots: &[GitRootBinding],
+        _input: &substrate_wire::PipeSessionStartInput,
+        _image: &str,
+    ) -> DispatchOutcome<ExecObservation> {
+        DispatchOutcome::NotDispatched(image_unserved())
+    }
+
     /// Writes one bounded frame to an admitted raw-pipe process.
     async fn write_pipe_session(&self, _id: &str, _bytes: &[u8]) -> Result<(), DriverError> {
         Err(DriverError::unserved(
@@ -1055,6 +1127,9 @@ pub struct HostDriver {
     /// What the open's probe proved of the executable lists (design 35 D14): host-private, never
     /// a published fact.
     exec_lists: confinement::linux::ExecListProof,
+    /// The image store, only where it opened and the open's probe proved a run on an image
+    /// (ADR 0055 decisions 6 and 8): host-private, not a published fact yet.
+    images: Option<image::ImageStore>,
 }
 
 #[cfg(target_os = "linux")]
@@ -1179,6 +1254,7 @@ impl HostDriver {
     /// # Errors
     ///
     /// Returns a typed driver error if the workspace root or reconciliation cannot be secured.
+    #[allow(clippy::too_many_lines)] // Every root, probe and runtime of the open, in its order.
     pub fn open(config: HostConfig) -> Result<Arc<Self>, DriverError> {
         // Before anything is written: a refused configuration leaves no trace on the host.
         validate_exec_cpu_cores(
@@ -1277,6 +1353,8 @@ impl HostDriver {
             exec_lists.subpaths,
         )?
         .proving_exec_denied_paths(exec_lists.denied_paths);
+        let images = open_images(&config, capability.facts.exec_namespaces.is_some());
+        let processes = processes.serving_images(images.clone());
         let workspace_destroy_namespace = filesystem.root_identity()?;
         Ok(Arc::new(Self {
             config,
@@ -1287,6 +1365,7 @@ impl HostDriver {
             workspace_destroy_namespace,
             quotas,
             exec_lists,
+            images,
         }))
     }
 
@@ -1295,6 +1374,14 @@ impl HostDriver {
     /// facts it proves and its entries without their paths (design 37 §§ 5 and 8).
     pub(crate) fn exec_list_proof(&self) -> confinement::linux::ExecListProof {
         self.exec_lists.clone()
+    }
+
+    /// The image store, where it opened and the open proved a run on an image (ADR 0055
+    /// decision 8); `None` otherwise, and every start that names an image is then refused
+    /// `image.archive-unserved`. The daemon's image routes receive archives through it.
+    #[must_use]
+    pub fn images(&self) -> Option<&image::ImageStore> {
+        self.images.as_ref()
     }
 
     /// Resolves a validated internal workspace-root identity.
@@ -2070,6 +2157,40 @@ impl Driver for HostDriver {
         };
         self.processes
             .start_pipe_with_git_roots(id, &workspace, git_roots, input)
+            .await
+    }
+
+    async fn start_exec_on_image(
+        &self,
+        id: &str,
+        workspace_root_name: &str,
+        git_roots: &[GitRootBinding],
+        input: &ExecStartInput,
+        image: &str,
+    ) -> DispatchOutcome<ExecObservation> {
+        let workspace = match self.workspace_path(workspace_root_name) {
+            Ok(value) => value,
+            Err(error) => return DispatchOutcome::NotDispatched(error),
+        };
+        self.processes
+            .start_on_image(id, &workspace, git_roots, input, image)
+            .await
+    }
+
+    async fn start_pipe_session_on_image(
+        &self,
+        id: &str,
+        workspace_root_name: &str,
+        git_roots: &[GitRootBinding],
+        input: &substrate_wire::PipeSessionStartInput,
+        image: &str,
+    ) -> DispatchOutcome<ExecObservation> {
+        let workspace = match self.workspace_path(workspace_root_name) {
+            Ok(value) => value,
+            Err(error) => return DispatchOutcome::NotDispatched(error),
+        };
+        self.processes
+            .start_pipe_on_image(id, &workspace, git_roots, input, image)
             .await
     }
 

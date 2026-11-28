@@ -6,12 +6,12 @@ use std::io::Write as _;
 use sha2::{Digest as _, Sha256};
 
 #[derive(Default)]
-pub(super) struct Tar {
+pub(crate) struct Tar {
     bytes: Vec<u8>,
 }
 
 /// One header's fields.
-pub(super) struct Header<'a> {
+pub(crate) struct Header<'a> {
     pub name: &'a [u8],
     pub flag: u8,
     pub mode: u32,
@@ -21,7 +21,7 @@ pub(super) struct Header<'a> {
 }
 
 impl<'a> Header<'a> {
-    pub(super) fn new(name: &'a [u8], flag: u8) -> Self {
+    pub(crate) fn new(name: &'a [u8], flag: u8) -> Self {
         Self {
             name,
             flag,
@@ -34,7 +34,7 @@ impl<'a> Header<'a> {
 }
 
 impl Tar {
-    pub(super) fn header(&mut self, header: &Header<'_>) -> &mut Self {
+    pub(crate) fn header(&mut self, header: &Header<'_>) -> &mut Self {
         let mut block = [0_u8; 512];
         let name_length = header.name.len().min(100);
         block[..name_length].copy_from_slice(&header.name[..name_length]);
@@ -60,14 +60,14 @@ impl Tar {
         self
     }
 
-    pub(super) fn data(&mut self, data: &[u8]) -> &mut Self {
+    pub(crate) fn data(&mut self, data: &[u8]) -> &mut Self {
         self.bytes.extend_from_slice(data);
         let padding = (512 - data.len() % 512) % 512;
         self.bytes.extend(std::iter::repeat_n(0, padding));
         self
     }
 
-    pub(super) fn file(&mut self, name: &str, mode: u32, data: &[u8]) -> &mut Self {
+    pub(crate) fn file(&mut self, name: &str, mode: u32, data: &[u8]) -> &mut Self {
         self.header(&Header {
             mode,
             size: data.len() as u64,
@@ -76,14 +76,14 @@ impl Tar {
         .data(data)
     }
 
-    pub(super) fn directory(&mut self, name: &str, mode: u32) -> &mut Self {
+    pub(crate) fn directory(&mut self, name: &str, mode: u32) -> &mut Self {
         self.header(&Header {
             mode,
             ..Header::new(name.as_bytes(), b'5')
         })
     }
 
-    pub(super) fn symlink(&mut self, name: &str, target: &str) -> &mut Self {
+    pub(crate) fn symlink(&mut self, name: &str, target: &str) -> &mut Self {
         self.header(&Header {
             mode: 0o777,
             link: target.as_bytes(),
@@ -91,19 +91,19 @@ impl Tar {
         })
     }
 
-    pub(super) fn hard_link(&mut self, name: &str, target: &str) -> &mut Self {
+    pub(crate) fn hard_link(&mut self, name: &str, target: &str) -> &mut Self {
         self.header(&Header {
             link: target.as_bytes(),
             ..Header::new(name.as_bytes(), b'1')
         })
     }
 
-    pub(super) fn special(&mut self, name: &str, flag: u8) -> &mut Self {
+    pub(crate) fn special(&mut self, name: &str, flag: u8) -> &mut Self {
         self.header(&Header::new(name.as_bytes(), flag))
     }
 
     /// A pax extended header holding `records`, each `key=value`.
-    pub(super) fn pax(&mut self, records: &[(&str, &[u8])]) -> &mut Self {
+    pub(crate) fn pax(&mut self, records: &[(&str, &[u8])]) -> &mut Self {
         let mut data = Vec::new();
         for (key, value) in records {
             let body = key.len() + value.len() + 3;
@@ -123,7 +123,7 @@ impl Tar {
     }
 
     /// A GNU long-name (`L`) or long-link (`K`) entry holding `text`.
-    pub(super) fn gnu_long(&mut self, flag: u8, text: &[u8]) -> &mut Self {
+    pub(crate) fn gnu_long(&mut self, flag: u8, text: &[u8]) -> &mut Self {
         let mut data = text.to_vec();
         data.push(0);
         self.header(&Header {
@@ -135,7 +135,7 @@ impl Tar {
     }
 
     /// The archive's bytes with its two end blocks and a record's zero padding.
-    pub(super) fn finish(&self) -> Vec<u8> {
+    pub(crate) fn finish(&self) -> Vec<u8> {
         let mut bytes = self.bytes.clone();
         bytes.extend(std::iter::repeat_n(0, 1024));
         let padding = (10_240 - bytes.len() % 10_240) % 10_240;
@@ -144,18 +144,18 @@ impl Tar {
     }
 
     /// [`Self::finish`], gzip-compressed.
-    pub(super) fn gzip(&self) -> Vec<u8> {
+    pub(crate) fn gzip(&self) -> Vec<u8> {
         gzip(&self.finish())
     }
 }
 
-pub(super) fn gzip(bytes: &[u8]) -> Vec<u8> {
+pub(crate) fn gzip(bytes: &[u8]) -> Vec<u8> {
     let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
     encoder.write_all(bytes).expect("in memory");
     encoder.finish().expect("in memory")
 }
 
-pub(super) fn digest(bytes: &[u8]) -> String {
+pub(crate) fn digest(bytes: &[u8]) -> String {
     format!("sha256:{}", hex::encode(Sha256::digest(bytes)))
 }
 
