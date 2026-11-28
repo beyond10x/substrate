@@ -74,6 +74,7 @@ fn host_root(name: &str, mount: &str) -> WritableRoot {
 
 fn exec_input(snapshot: &str, argv: &[&str], writable_roots: Vec<WritableRoot>) -> ExecStartInput {
     ExecStartInput {
+        image: None,
         writable_roots,
         read_only_roots: Vec::new(),
         read_only_files: Vec::new(),

@@ -526,6 +526,7 @@ mod imp {
                 None => None,
             };
             Ok(ExecStartInput {
+                image: None,
                 workspace: root_name.to_owned(),
                 argv: command.argv.clone(),
                 env: ExecEnvironment {

@@ -33,8 +33,8 @@ use sha2::Digest as _;
 
 const RUNNER: &str = env!("CARGO_BIN_EXE_b10x-substrate-conformance");
 const SERVER_NAME: &str = "settling.substrate.test";
-const CONTRACT: &str = "substrate-wire/0.30.0";
-const CONTRACT_SHA256: &str = "187ac7a7e9202a4626d29f2241e26c6151f79cb07884016d6160dc5a739db255";
+const CONTRACT: &str = "substrate-wire/0.31.0";
+const CONTRACT_SHA256: &str = "efe0610717191a087bda92b4123bfe08a5a3d3f6e1d880eb573a6228d5c7c993";
 const ECHO: &str = "/bin/echo";
 /// The credential the token command prints: the bundle's format, a fixed 43-character body.
 const SENTINEL: &str = "identity_access_v1_SENTINELsentinelSENTINELsentinelSENTINELsen";

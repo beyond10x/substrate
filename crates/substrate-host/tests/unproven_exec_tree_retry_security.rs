@@ -92,6 +92,7 @@ fn driver(cgroup_root: &Path, workspaces: &Path, max_tracked_execs: usize) -> Ar
 
 fn exec_input(snapshot: &str, argv: &[&str]) -> ExecStartInput {
     ExecStartInput {
+        image: None,
         writable_roots: Vec::new(),
         read_only_roots: Vec::new(),
         read_only_files: Vec::new(),

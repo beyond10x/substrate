@@ -35,3 +35,13 @@ pub async fn stderr_of_unready(child: &mut tokio::process::Child) -> String {
     }
     String::from_utf8_lossy(&stderr).into_owned()
 }
+
+/// Whether the Unix socket at `path` accepts a connection now: the readiness of a daemon that
+/// serves one.
+///
+/// The path's existence is not readiness. `bind(2)` creates the path and `listen(2)` then makes
+/// the socket accept, so a connect between the two is refused, and so is one to a path whose
+/// daemon is gone. The probe's connection is closed without a request.
+pub async fn unix_socket_accepts(path: &std::path::Path) -> bool {
+    tokio::net::UnixStream::connect(path).await.is_ok()
+}

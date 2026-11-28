@@ -156,7 +156,9 @@ echo "delegated-lane: ${systemd_line}"
 # The confinement contract's adversary and security-review cases that need the delegated root ran
 # above too, and are absent, exit 0, without it. Run each binary again and require every case's
 # own `executed` line and no `ABSENT` line, so a case that did not run fails here. `-p <package>`
-# first names a package other than the host crate.
+# first names a package other than the host crate. `--lib <filter>` in place of the binary runs
+# the package's library tests whose names hold `<filter>`; a filter that matches nothing prints
+# none of the lines and fails.
 require_executed() {
   local package=b10x-substrate-host
   if [[ "$1" == "-p" ]]; then
@@ -164,9 +166,15 @@ require_executed() {
     shift 2
   fi
   local binary="$1"
+  local target=(--test "$1")
+  if [[ "$1" == "--lib" ]]; then
+    binary="--lib $2"
+    target=(--lib "$2")
+    shift
+  fi
   shift
   local log
-  log="$(cargo test -p "${package}" --locked --test "${binary}" \
+  log="$(cargo test -p "${package}" --locked "${target[@]}" \
     -- --nocapture --test-threads=1 2>&1)" || { printf '%s\n' "${log}" >&2; exit 1; }
   printf '%s\n' "${log}"
   if grep -q 'ABSENT' <<<"${log}"; then
@@ -188,6 +196,32 @@ require_executed security_review_confinement 'security review linux start env: e
   'egress listener review: executed, none held during the run, baseline restored'
 require_executed sandbox_parity \
   'sandbox parity bubblewrap delegated: executed, 23 rows present'
+# ADR 0055, design 38 § 3.5: a confined exec and a raw-pipe session on an unpacked image tree,
+# the driver's cases (`process::image_view_tests`) and the security review's
+# (`image_view_security_tests`), library tests of the host crate. Each case by its own line.
+require_executed --lib image_view \
+  'image view probe: executed' \
+  'image view os-release: executed' \
+  'image view read-only tree: executed' \
+  'image view no host system paths: executed' \
+  'image view workspace writable: executed' \
+  'image view no egress: executed' \
+  'image view no nested user namespace: executed' \
+  'image view cleared environment: executed' \
+  'image view bounds and whole-tree kill: executed' \
+  'image view held while running: executed' \
+  'image view pipe session: executed' \
+  'image view review seccomp ioctl refusals: executed' \
+  'image view review no new privileges: executed' \
+  'image view review read-only nosuid tree and writable set: executed' \
+  'image view review tree entries decide no fixed mount: executed' \
+  'image view review read-only runtime over a tree link: executed' \
+  'image view review no host path through links: executed' \
+  'image view review tree unchanged by a run: executed' \
+  'image view review no descriptor of the store in the run: executed' \
+  'image view review a swapped entry binds the pinned one: executed' \
+  'image view review the hold lasts while any run of the digest runs: executed' \
+  'image view review refusals name no host path in their order: executed'
 # Design 29: scoped workspace write and output retention, each case by its own line. Design 35:
 # the `exec` lines, runs held to an executable allow-list by the helper built above. The first
 # of them is the acceptance: a program beneath a listed directory runs, and one outside it fails
@@ -806,6 +840,11 @@ cargo test -p b10x-substrate-daemon --test processes --locked -- --nocapture --t
 # its own `executed` line, or an `ABSENT (` line where the helper is unset or the open withheld
 # a fact, and the function then reports no delegated count; so the lines are required by name
 # and no `ABSENT` line is taken.
+#
+# Images (ADR 0055): the runner starts the daemon of `runtime_clean_room_runs_on_images` with
+# `--image-store` on a private directory and puts a program `cc` links statically in the image.
+# Each delegated case prints its own `executed` line, or an `ABSENT (` line where `cc` builds no
+# static program or the open withheld `image.archive`.
 vectors_log="$(cargo test -p b10x-substrate-daemon --test runtime_vectors \
   -- --nocapture "$@" 2>&1)" || { printf '%s\n' "${vectors_log}" >&2; exit 1; }
 printf '%s\n' "${vectors_log}"
@@ -826,7 +865,14 @@ for line in \
   'runtime exec lists program unlisted: executed' \
   'runtime exec lists shape: executed' \
   'runtime exec lists git root: executed' \
-  'runtime exec lists dynamic helper: executed'; do
+  'runtime exec lists dynamic helper: executed' \
+  'runtime images fact: executed' \
+  'runtime images upload in chunks: executed' \
+  'runtime images exec reads the archive: executed' \
+  'runtime images digest mismatch leaves nothing: executed' \
+  'runtime images chunk out of order: executed' \
+  'runtime images delete while held: executed' \
+  'runtime images parent component: executed'; do
   if ! grep -qF "${line}" <<<"${vectors_log}"; then
     echo "delegated-lane: runtime_vectors did not print '${line}'" >&2
     exit 1

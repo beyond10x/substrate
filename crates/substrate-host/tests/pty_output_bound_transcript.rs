@@ -65,6 +65,7 @@ fn pty_start(snapshot: &str, argv: &[&str], output_bytes: u64) -> PipeSessionSta
     PipeSessionStartInput {
         capture: substrate_wire::CaptureMode::Recorded,
         exec: ExecStartInput {
+            image: None,
             writable_roots: Vec::new(),
             workspace: "ws_test".to_owned(),
             argv: argv.iter().map(|part| (*part).to_owned()).collect(),

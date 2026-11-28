@@ -364,6 +364,7 @@ fn the_first_unmet_requirement_in_contract_order_is_refused_by_name() {
 
 fn applied(cgroup: Option<String>, requires: Option<ConfinementRequires>) -> AppliedConfinement {
     AppliedConfinement {
+        image: None,
         capability_snapshot: format!("sha256:{}", "7".repeat(64)),
         cgroup,
         filesystem: AppliedFilesystem::WorkspaceReadWriteSystemReadOnly,

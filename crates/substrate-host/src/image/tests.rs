@@ -1007,3 +1007,24 @@ fn a_published_root_is_read_only_and_no_unpack_name_is_left() {
     assert_eq!(mode & 0o7777, 0o550);
     assert_eq!(fixture.published(), [tree.digest[7..].to_owned()]);
 }
+
+#[test]
+fn the_published_trees_are_listed_in_digest_order_up_to_the_limit() {
+    let fixture = Fixture::new();
+    assert!(fixture.store.trees(8).expect("listed").is_empty());
+    let mut digests: Vec<String> = (0..3)
+        .map(|index| {
+            let mut tar = Tar::default();
+            tar.file("file", 0o644, format!("tree {index}").as_bytes());
+            fixture.create(&tar.gzip()).expect("created").digest
+        })
+        .collect();
+    digests.sort();
+    assert_eq!(fixture.store.trees(8).expect("listed"), digests);
+    assert_eq!(fixture.store.trees(2).expect("listed"), digests[..2]);
+    fixture.store.delete(&digests[1]).expect("deleted");
+    assert_eq!(
+        fixture.store.trees(8).expect("listed"),
+        [digests[0].clone(), digests[2].clone()]
+    );
+}

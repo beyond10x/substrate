@@ -44,6 +44,9 @@ pub(crate) struct BackendBinding {
 pub(crate) struct Probed {
     pub(crate) snapshot: CapabilitySnapshot,
     pub(crate) exec_lists: ExecListProof,
+    /// The image store, where it opened and a throwaway run on an image held (ADR 0055
+    /// decision 8): exactly where the snapshot publishes `image.archive`.
+    pub(crate) images: Option<crate::image::ImageStore>,
 }
 
 #[derive(Serialize)]
@@ -169,7 +172,19 @@ pub(crate) fn probe_host(
     let writable_bind = exec
         && (!config.writable_roots.is_empty() || workspace_git)
         && crate::writable_roots::mechanism_is_provable(&config.bubblewrap);
+    // ADR 0055 decision 8: the store directory opened and held to its rules, `openat2` beneath it,
+    // and one throwaway run on an image, gated on the floor the run rides. Nothing is opened or
+    // probed where no store is configured.
+    let images = crate::open_images(config, exec && workspace);
     let facts = CapabilityFacts {
+        image_archive: images.as_ref().map(|store| {
+            let limits = store.limits();
+            substrate_wire::ImageArchiveFacts {
+                max_archive_bytes: limits.max_archive_bytes,
+                max_unpacked_bytes: limits.max_unpacked_bytes,
+                max_entries: limits.max_entries,
+            }
+        }),
         events_pull: Some(true),
         events_stream: Some(true),
         events_retention_events: Some(config.event_retention),
@@ -329,6 +344,7 @@ pub(crate) fn probe_host(
             withheld,
         },
         exec_lists,
+        images,
     })
 }
 

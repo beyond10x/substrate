@@ -1590,6 +1590,7 @@ impl PipeSessionBuilder {
         }
         let (aperture, apertures) = aperture_selection(self.apertures);
         let exec = substrate_wire::ExecStartInput {
+            image: None,
             writable_roots: self.writable_roots,
             workspace: self.workspace.observed.id.clone(),
             argv: self.argv,
@@ -2086,6 +2087,7 @@ impl CommandBuilder {
         let capability_snapshot = self.client.machine().capability_snapshot;
         let (aperture, apertures) = aperture_selection(self.apertures);
         let input = substrate_wire::ExecStartInput {
+            image: None,
             writable_roots: self.writable_roots,
             workspace: self.workspace_id,
             argv: self.argv,
@@ -2548,7 +2550,7 @@ mod tests {
         let socket = temporary.path().join("daemon.sock");
         let listener = UnixListener::bind(&socket).expect("bind fake daemon");
         let vector: Value = serde_json::from_str(include_str!(
-            "../../../contracts/substrate-wire/0.30.0/vectors/http/machine-probe.json"
+            "../../../contracts/substrate-wire/0.31.0/vectors/http/machine-probe.json"
         ))
         .expect("machine vector");
         let machine = serde_json::to_vec(
@@ -2698,7 +2700,7 @@ mod tests {
         let socket = temporary.path().join("daemon.sock");
         let listener = UnixListener::bind(&socket).expect("bind fake daemon");
         let vector: Value = serde_json::from_str(include_str!(
-            "../../../contracts/substrate-wire/0.30.0/vectors/http/machine-probe.json"
+            "../../../contracts/substrate-wire/0.31.0/vectors/http/machine-probe.json"
         ))
         .expect("machine vector");
         let machine = serde_json::to_vec(
@@ -2793,6 +2795,7 @@ mod tests {
     #[test]
     fn command_bytes_do_not_claim_unadvertised_additions() {
         let input = substrate_wire::ExecStartInput {
+            image: None,
             writable_roots: Vec::new(),
             workspace: "ws_example".to_owned(),
             argv: vec!["/usr/bin/true".to_owned()],
@@ -2863,7 +2866,7 @@ mod tests {
         let socket = temporary.path().join("daemon.sock");
         let listener = UnixListener::bind(&socket).expect("bind fake daemon");
         let vector: Value = serde_json::from_str(include_str!(
-            "../../../contracts/substrate-wire/0.30.0/vectors/http/machine-probe.json"
+            "../../../contracts/substrate-wire/0.31.0/vectors/http/machine-probe.json"
         ))
         .expect("machine vector");
         let machine = serde_json::to_vec(
@@ -3007,7 +3010,7 @@ mod tests {
         let socket = temporary.path().join("daemon.sock");
         let listener = UnixListener::bind(&socket).expect("bind fake daemon");
         let vector: Value = serde_json::from_str(include_str!(
-            "../../../contracts/substrate-wire/0.30.0/vectors/http/machine-probe.json"
+            "../../../contracts/substrate-wire/0.31.0/vectors/http/machine-probe.json"
         ))
         .expect("machine vector");
         let machine = serde_json::to_vec(
@@ -3166,7 +3169,7 @@ mod tests {
         let socket = temporary.path().join("daemon.sock");
         let listener = UnixListener::bind(&socket).expect("bind fake daemon");
         let vector: Value = serde_json::from_str(include_str!(
-            "../../../contracts/substrate-wire/0.30.0/vectors/http/machine-probe.json"
+            "../../../contracts/substrate-wire/0.31.0/vectors/http/machine-probe.json"
         ))
         .expect("machine vector");
         let machine = serde_json::to_vec(
@@ -3341,7 +3344,7 @@ mod tests {
         let socket = temporary.path().join("daemon.sock");
         let listener = UnixListener::bind(&socket).expect("bind fake daemon");
         let vector: Value = serde_json::from_str(include_str!(
-            "../../../contracts/substrate-wire/0.30.0/vectors/http/machine-probe.json"
+            "../../../contracts/substrate-wire/0.31.0/vectors/http/machine-probe.json"
         ))
         .expect("machine vector");
         let machine = serde_json::to_vec(
@@ -3540,7 +3543,7 @@ mod tests {
         let socket = temporary.path().join("daemon.sock");
         let listener = UnixListener::bind(&socket).expect("bind fake daemon");
         let vector: Value = serde_json::from_str(include_str!(
-            "../../../contracts/substrate-wire/0.30.0/vectors/http/machine-probe.json"
+            "../../../contracts/substrate-wire/0.31.0/vectors/http/machine-probe.json"
         ))
         .expect("machine vector");
         let machine = serde_json::to_vec(
@@ -3746,7 +3749,7 @@ mod tests {
         let listener = UnixListener::bind(&socket).expect("bind fake daemon");
         let machine = serde_json::to_vec(
             serde_json::from_str::<Value>(include_str!(
-                "../../../contracts/substrate-wire/0.30.0/vectors/http/machine-probe.json"
+                "../../../contracts/substrate-wire/0.31.0/vectors/http/machine-probe.json"
             ))
             .expect("machine vector")
             .pointer("/expected/response/body")
@@ -3792,7 +3795,7 @@ mod tests {
             .into(),
         };
         let exec_vector = result_of(include_str!(
-            "../../../contracts/substrate-wire/0.30.0/vectors/http/exec-get.json"
+            "../../../contracts/substrate-wire/0.31.0/vectors/http/exec-get.json"
         ));
         let exec_of = |word: &str| {
             let mut observed = exec_vector.clone();
@@ -3805,7 +3808,7 @@ mod tests {
             }
         };
         let session_vector = result_of(include_str!(
-            "../../../contracts/substrate-wire/0.30.0/vectors/http/pipe-session-start.json"
+            "../../../contracts/substrate-wire/0.31.0/vectors/http/pipe-session-start.json"
         ));
         let session_of = |word: &str| {
             let mut observed = session_vector.clone();

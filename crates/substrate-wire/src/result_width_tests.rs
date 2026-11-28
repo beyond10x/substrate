@@ -374,6 +374,7 @@ fn the_character_the_widest_forms_are_filled_with_is_the_costliest_there_is() {
 
 fn minimal_start() -> ExecStartInput {
     ExecStartInput {
+        image: None,
         workspace: "ws_01".to_owned(),
         argv: vec!["true".to_owned()],
         env: ExecEnvironment {
@@ -440,6 +441,9 @@ fn full_start() -> ExecStartInput {
         format!("tools/{EVERY_COST}"),
     ]);
     start.sandbox.exec_denied_paths = vec![format!("tools/{EVERY_COST}/unsafe")];
+    start.image = Some(crate::ImageRef {
+        digest: format!("sha256:{EVERY_COST}"),
+    });
     start.workspace_access = WorkspaceAccess::Scoped {
         writable_subtrees: vec![format!("out/{EVERY_COST}")],
     };
@@ -569,6 +573,7 @@ fn stored_root(root: &WritableRoot) -> AppliedWritableRoot {
 fn stored_applied(start: &ExecStartInput, echo: bool, listed: bool) -> AppliedConfinement {
     let selected = start.sandbox.aperture.iter().count() + start.sandbox.apertures.len();
     AppliedConfinement {
+        image: start.image.clone(),
         capability_snapshot: if echo {
             start.sandbox.capability_snapshot.clone()
         } else {

@@ -19,6 +19,7 @@ use super::{
 /// roots of one name and mount, and sets nothing else a result follows.
 fn start(apertures: usize, roots: usize) -> ExecStartInput {
     ExecStartInput {
+        image: None,
         workspace: "ws_01".to_owned(),
         argv: vec!["true".to_owned()],
         env: ExecEnvironment {

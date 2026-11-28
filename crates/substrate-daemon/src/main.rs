@@ -298,6 +298,8 @@ struct Arguments {
             "writable_roots",
             "ca_bundle",
             "exec_gate",
+            "image_store",
+            "image_store_bytes",
         ]
     )]
     kubernetes_config: Option<PathBuf>,
@@ -447,6 +449,28 @@ struct Arguments {
     /// starts without the lists and its snapshot says why.
     #[arg(long, value_name = "PATH")]
     exec_gate: Option<PathBuf>,
+
+    /// The directory of the image store, which receives root filesystem archives and holds their
+    /// unpacked trees (ADR 0055 decision 6).
+    ///
+    /// Absent, the `image.archive` fact is absent and every image create and every start that
+    /// names an image is refused. The directory must be owned by the daemon's uid with no group
+    /// or other permission, and empty or a store this daemon made; otherwise the daemon starts
+    /// without the fact.
+    #[arg(long, value_name = "DIRECTORY")]
+    image_store: Option<PathBuf>,
+
+    /// The bytes of unpacked data the image store holds (ADR 0055 decision 6, amendment of
+    /// 2026-11-28): every record is charged its own unpacked bytes, or its declared size while
+    /// it is received, whether or not another record names the same tree. One subject holds at
+    /// most a quarter of it. Beyond either, a create or a complete is `image.store-full`.
+    #[arg(
+        long,
+        value_name = "BYTES",
+        default_value_t = substrate_daemon::DEFAULT_IMAGE_STORE_BYTES,
+        value_parser = clap::value_parser!(u64).range(1..)
+    )]
+    image_store_bytes: u64,
 
     /// Trust a delegated-context signer as `kid=issuer=base64url-public-key` (repeatable). ADR 0011.
     ///
@@ -646,6 +670,8 @@ impl From<Arguments> for DaemonConfig {
             writable_roots: arguments.writable_roots,
             ca_bundle: arguments.ca_bundle,
             exec_gate: arguments.exec_gate,
+            image_store: arguments.image_store,
+            image_store_bytes: arguments.image_store_bytes,
             delegated_context_keys: arguments.delegated_context_keys,
             require_delegated_context: arguments.require_delegated_context,
             tcp,
@@ -744,6 +770,50 @@ mod tests {
         assert_eq!(
             super::DaemonConfig::from(named).exec_gate,
             Some(std::path::PathBuf::from("/usr/libexec/substrate-exec-gate"))
+        );
+    }
+
+    /// ADR 0055 decision 6: no `--image-store` names no store, and no environment variable names
+    /// one; a given directory reaches the host configuration unchanged.
+    #[test]
+    fn image_store_is_absent_by_default_and_reaches_the_host_configuration() {
+        let default = Arguments::try_parse_from(REQUIRED).expect("default arguments");
+        assert_eq!(super::DaemonConfig::from(default).image_store, None);
+        let named = Arguments::try_parse_from(
+            REQUIRED
+                .into_iter()
+                .chain(["--image-store", "/var/lib/substrate/images"]),
+        )
+        .expect("a store");
+        assert_eq!(
+            super::DaemonConfig::from(named).image_store,
+            Some(std::path::PathBuf::from("/var/lib/substrate/images"))
+        );
+    }
+
+    /// ADR 0055, amendment of 2026-11-28: the store's bytes default to 16 GiB, take a figure
+    /// over zero and reach the application's configuration.
+    #[test]
+    fn image_store_bytes_default_to_sixteen_gibibytes_and_take_a_figure_over_zero() {
+        let default = Arguments::try_parse_from(REQUIRED).expect("default arguments");
+        assert_eq!(
+            super::DaemonConfig::from(default).image_store_bytes,
+            17_179_869_184
+        );
+        let named = Arguments::try_parse_from(
+            REQUIRED
+                .into_iter()
+                .chain(["--image-store-bytes", "1073741824"]),
+        )
+        .expect("a figure");
+        assert_eq!(
+            super::DaemonConfig::from(named).image_store_bytes,
+            1_073_741_824
+        );
+        assert!(
+            Arguments::try_parse_from(REQUIRED.into_iter().chain(["--image-store-bytes", "0"]))
+                .is_err(),
+            "zero bytes"
         );
     }
 
@@ -901,6 +971,8 @@ mod tests {
             ["--writable-root", "cache=/srv/cache"],
             ["--ca-bundle", "/etc/ca.pem"],
             ["--exec-gate", "/usr/libexec/substrate-exec-gate"],
+            ["--image-store", "/var/lib/substrate/images"],
+            ["--image-store-bytes", "1073741824"],
         ] {
             let refused = Arguments::try_parse_from(KUBERNETES.into_iter().chain(host_only))
                 .and_then(Arguments::validated);

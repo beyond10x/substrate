@@ -53,9 +53,9 @@ const DAEMON: &str = env!("CARGO_BIN_EXE_substrate-daemon");
 const CGROUP_EXEC: &str = env!("CARGO_BIN_EXE_substrate-cgroup-exec");
 const DAEMON_OVERRIDE_VARIABLE: &str = "SUBSTRATE_VECTORS_DAEMON";
 /// Pinned independently of the daemon implementation: the clean-room client verifies what ships.
-const ADVERTISED_CONTRACT: &str = "substrate-wire/0.30.0";
+const ADVERTISED_CONTRACT: &str = "substrate-wire/0.31.0";
 const ADVERTISED_CONTRACT_SHA256: &str =
-    "187ac7a7e9202a4626d29f2241e26c6151f79cb07884016d6160dc5a739db255";
+    "efe0610717191a087bda92b4123bfe08a5a3d3f6e1d880eb573a6228d5c7c993";
 
 fn daemon_binary() -> PathBuf {
     std::env::var_os(DAEMON_OVERRIDE_VARIABLE).map_or_else(|| PathBuf::from(DAEMON), PathBuf::from)
@@ -710,7 +710,7 @@ impl Daemon {
         Self::spawn(command, socket, root.join("workspaces")).await
     }
 
-    /// Starts `command` and waits for its socket.
+    /// Starts `command` and waits until its socket accepts a connection.
     async fn spawn(
         command: Vec<String>,
         socket: unix_socket::SocketPath,
@@ -732,7 +732,7 @@ impl Daemon {
             captured
         });
         let deadline = Instant::now() + readiness::DAEMON_READINESS;
-        while !socket.exists() {
+        while !readiness::unix_socket_accepts(&socket).await {
             if let Some(status) = child.try_wait().expect("daemon status") {
                 let error = (&mut stderr).await.unwrap_or_default();
                 panic!("substrate-daemon exited before readiness ({status}): {error}");
@@ -744,7 +744,8 @@ impl Daemon {
                     .map(Result::unwrap_or_default)
                     .unwrap_or_default();
                 panic!(
-                    "substrate-daemon did not create its Unix socket within {:?}: {error}",
+                    "substrate-daemon did not accept a connection on its Unix socket within \
+                     {:?}: {error}",
                     readiness::DAEMON_READINESS
                 );
             }
@@ -2672,6 +2673,54 @@ async fn check_promoted_route_inventory(
             "request.schema-invalid",
         ),
         (
+            "images.list",
+            "GET",
+            "/v1/images?unexpected=1".to_owned(),
+            None,
+            422,
+            "request.schema-invalid",
+        ),
+        (
+            "images.create",
+            "POST",
+            "/v1/images".to_owned(),
+            Some(invalid_body),
+            422,
+            "request.schema-invalid",
+        ),
+        (
+            "images.get",
+            "GET",
+            format!("/v1/images/{PROBE_IMAGE_DIGEST}?unexpected=1"),
+            None,
+            422,
+            "request.schema-invalid",
+        ),
+        (
+            "images.delete",
+            "DELETE",
+            format!("/v1/images/{PROBE_IMAGE_DIGEST}"),
+            Some(invalid_body),
+            422,
+            "request.schema-invalid",
+        ),
+        (
+            "images.chunk",
+            "POST",
+            format!("/v1/images/{PROBE_IMAGE_DIGEST}/chunks"),
+            Some(invalid_body),
+            422,
+            "request.schema-invalid",
+        ),
+        (
+            "images.complete",
+            "POST",
+            format!("/v1/images/{PROBE_IMAGE_DIGEST}/complete"),
+            Some(invalid_body),
+            422,
+            "request.schema-invalid",
+        ),
+        (
             "exec.get",
             "GET",
             "/v1/execs/ex_missing?unexpected=1".to_owned(),
@@ -2991,7 +3040,7 @@ async fn check_promoted_route_inventory(
     let expected: BTreeSet<String> = {
         let registry = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../..")
-            .join("contracts/substrate-wire/0.30.0/operations.json");
+            .join("contracts/substrate-wire/0.31.0/operations.json");
         let document: Value = serde_json::from_slice(
             &std::fs::read(&registry).expect("promoted operation registry bytes"),
         )
@@ -9021,6 +9070,48 @@ async fn runtime_clean_room_holds_runs_to_executable_lists() {
     EXEC_LIST_CASES.assert_passed(PART, passed, true);
 }
 
+/// A started daemon is one whose socket accepts a connection, never one whose socket path exists.
+/// A path that refuses (here a socket file whose listener is closed) is not readiness, and a
+/// process that exits while its path refuses is reported as an exit before readiness with its own
+/// stderr. A stand-in shell plays the daemon. Not a runtime vector: no request is answered.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_socket_path_that_refuses_a_connection_is_not_a_started_daemon() {
+    let root = TempDir::with_prefix("substrate-refusing-socket-").expect("case directory");
+    let socket = unix_socket::socket_path(root.path(), "substrate.sock");
+    drop(std::os::unix::net::UnixListener::bind(&*socket).expect("bind the socket"));
+    assert!(socket.exists(), "the closed socket leaves its path");
+    assert!(
+        !readiness::unix_socket_accepts(&socket).await,
+        "a path whose listener is closed refuses"
+    );
+
+    let command = ["/bin/sh", "-c", "echo stand-in-marker >&2; exit 3"]
+        .map(str::to_owned)
+        .to_vec();
+    let started = tokio::spawn(Daemon::spawn(command, socket, root.path().join("ws"))).await;
+    let Err(panicked) = started else {
+        panic!("a process behind a refusing socket path was taken for a started daemon");
+    };
+    let payload = panicked.into_panic();
+    let message = payload
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| payload.downcast_ref::<&str>().copied())
+        .expect("a panic message");
+    assert!(
+        message.starts_with("substrate-daemon exited before readiness")
+            && message.contains("stand-in-marker"),
+        "{message}"
+    );
+
+    let listening = unix_socket::socket_path(root.path(), "listening.sock");
+    let _listener = std::os::unix::net::UnixListener::bind(&*listening).expect("bind the socket");
+    assert!(
+        readiness::unix_socket_accepts(&listening).await,
+        "a listening socket accepts"
+    );
+}
+
 /// Design 37 § 7: a daemon told to serve the lists with a helper the driver refuses does not
 /// start. Started with `--exec-gate` naming a dynamically linked build of the helper, it exits
 /// non-zero naming `config.exec-gate-invalid` and never creates its socket. Not a runtime vector:
@@ -9517,12 +9608,617 @@ async fn runtime_clean_room_relays_local_endpoints_to_their_runs() {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Images (ADR 0055)
+// ---------------------------------------------------------------------------------------------
+
+/// A digest no archive of this file has, which the route probes and the portable lane name.
+const PROBE_IMAGE_DIGEST: &str =
+    "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+/// The image's `/etc/os-release`, which a run on it reads in place of the host's.
+const IMAGE_OS_RELEASE: &str = "ID=substrate-runtime-image\nNAME=\"the archive's own\"\n";
+
+/// The delegated cases of the images, each printing its own line.
+const IMAGE_DELEGATED_NAMES: [&str; 7] = [
+    "runtime images fact",
+    "runtime images upload in chunks",
+    "runtime images exec reads the archive",
+    "runtime images digest mismatch leaves nothing",
+    "runtime images chunk out of order",
+    "runtime images delete while held",
+    "runtime images parent component",
+];
+
+/// The program the delegated image puts in its `/bin`: `cat <path>` and `sleep <seconds>`.
+const IMAGE_PROGRAM: &str = r#"
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+int main(int argc, char **argv) {
+    if (argc == 3 && !strcmp(argv[1], "cat")) {
+        int fd = open(argv[2], O_RDONLY);
+        if (fd < 0) return 3;
+        char buffer[4096];
+        ssize_t n;
+        while ((n = read(fd, buffer, sizeof buffer)) > 0) fwrite(buffer, 1, (size_t)n, stdout);
+        return 0;
+    }
+    if (argc == 3 && !strcmp(argv[1], "sleep")) {
+        sleep((unsigned)atoi(argv[2]));
+        return 0;
+    }
+    return 2;
+}
+"#;
+
+/// A ustar archive written by hand: the clean room links no implementation, the unpacker's
+/// included.
+#[derive(Default)]
+struct ImageTar(Vec<u8>);
+
+impl ImageTar {
+    fn entry(mut self, name: &str, flag: u8, mode: u32, data: &[u8]) -> Self {
+        fn octal(field: &mut [u8], value: u64) {
+            let width = field.len() - 1;
+            field[..width].copy_from_slice(format!("{value:0width$o}").as_bytes());
+            field[width] = 0;
+        }
+        let mut block = [0_u8; 512];
+        block[..name.len()].copy_from_slice(name.as_bytes());
+        octal(&mut block[100..108], u64::from(mode));
+        octal(&mut block[108..116], 0);
+        octal(&mut block[116..124], 0);
+        octal(&mut block[124..136], data.len() as u64);
+        octal(&mut block[136..148], 0);
+        block[156] = flag;
+        block[257..263].copy_from_slice(b"ustar\0");
+        block[263..265].copy_from_slice(b"00");
+        block[148..156].copy_from_slice(b"        ");
+        let sum: u64 = block.iter().map(|&byte| u64::from(byte)).sum();
+        octal(&mut block[148..155], sum);
+        block[155] = b' ';
+        self.0.extend_from_slice(&block);
+        self.0.extend_from_slice(data);
+        self.0
+            .extend(std::iter::repeat_n(0, (512 - data.len() % 512) % 512));
+        self
+    }
+
+    fn directory(self, name: &str) -> Self {
+        self.entry(name, b'5', 0o755, b"")
+    }
+
+    fn file(self, name: &str, mode: u32, data: &[u8]) -> Self {
+        self.entry(name, b'0', mode, data)
+    }
+
+    /// The archive with its two end blocks, gzip-compressed in stored deflate blocks.
+    fn gzip(mut self) -> Vec<u8> {
+        self.0.extend(std::iter::repeat_n(0, 1024));
+        gzip_stored(&self.0)
+    }
+}
+
+/// `bytes` as one gzip member whose deflate stream holds only stored blocks (RFC 1951 § 3.2.4).
+fn gzip_stored(bytes: &[u8]) -> Vec<u8> {
+    let mut crc = 0xffff_ffff_u32;
+    for &byte in bytes {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = if crc & 1 == 1 {
+                (crc >> 1) ^ 0xedb8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    let mut out = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff];
+    let mut blocks = bytes.chunks(65_535).peekable();
+    if blocks.peek().is_none() {
+        out.extend_from_slice(&[1, 0, 0, 0xff, 0xff]);
+    }
+    while let Some(block) = blocks.next() {
+        let length = u16::try_from(block.len()).expect("a stored block");
+        out.push(u8::from(blocks.peek().is_none()));
+        out.extend_from_slice(&length.to_le_bytes());
+        out.extend_from_slice(&(!length).to_le_bytes());
+        out.extend_from_slice(block);
+    }
+    out.extend_from_slice(&(!crc).to_le_bytes());
+    out.extend_from_slice(
+        &u32::try_from(bytes.len() % (1 << 32))
+            .expect("ISIZE")
+            .to_le_bytes(),
+    );
+    out
+}
+
+fn image_digest(bytes: &[u8]) -> String {
+    format!("sha256:{}", sha256_hex(bytes))
+}
+
+/// [`IMAGE_PROGRAM`] built with the host's `cc` as a static program, or the reason it is not.
+fn image_program(directory: &Path) -> Result<Vec<u8>, String> {
+    let source = directory.join("image-program.c");
+    let built = directory.join("image-program");
+    std::fs::write(&source, IMAGE_PROGRAM).expect("the program's source");
+    let output = std::process::Command::new("cc")
+        .args(["-static", "-O1", "-o"])
+        .arg(&built)
+        .arg(&source)
+        .output()
+        .map_err(|error| format!("no C compiler named cc: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "cc built no static program: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(std::fs::read(&built).expect("the built program"))
+}
+
+/// Creates the record of `size` bytes under `digest`, requiring 201 and a receiving record.
+async fn create_image(daemon: &Daemon, digest: &str, size: usize, operation: &str) {
+    let (status, created) = daemon
+        .call(
+            "POST",
+            "/v1/images",
+            &format!("req_{operation}"),
+            Some(&mutation(
+                operation,
+                &json!({ "digest": digest, "size_bytes": size }),
+            )),
+        )
+        .await;
+    assert_eq!(status, 201, "{created}");
+    assert_eq!(created["result"]["state"], "receiving", "{created}");
+    assert_eq!(created["result"]["received_bytes"], 0, "{created}");
+}
+
+/// Appends `bytes` at `offset`, returning the answer.
+async fn image_chunk(
+    daemon: &Daemon,
+    digest: &str,
+    offset: usize,
+    bytes: &[u8],
+    operation: &str,
+) -> (u16, Value) {
+    daemon
+        .call(
+            "POST",
+            &format!("/v1/images/{digest}/chunks"),
+            &format!("req_{operation}"),
+            Some(&mutation(
+                operation,
+                &json!({ "offset": offset, "content": BASE64.encode(bytes) }),
+            )),
+        )
+        .await
+}
+
+/// Completes `digest`, returning the answer.
+async fn complete_image(daemon: &Daemon, digest: &str, operation: &str) -> (u16, Value) {
+    daemon
+        .call(
+            "POST",
+            &format!("/v1/images/{digest}/complete"),
+            &format!("req_{operation}"),
+            Some(&mutation(operation, &json!({}))),
+        )
+        .await
+}
+
+/// Deletes `digest`, returning the answer.
+async fn delete_image(daemon: &Daemon, digest: &str, operation: &str) -> (u16, Value) {
+    daemon
+        .call(
+            "DELETE",
+            &format!("/v1/images/{digest}"),
+            &format!("req_{operation}"),
+            Some(&mutation(operation, &json!({}))),
+        )
+        .await
+}
+
+/// Uploads `archive` under `digest` in three chunks and completes it, returning the answer of
+/// the complete.
+async fn upload_image(daemon: &Daemon, digest: &str, archive: &[u8], tag: &str) -> (u16, Value) {
+    create_image(
+        daemon,
+        digest,
+        archive.len(),
+        &format!("01JIMAGEUPLOAD-CREATE-{tag}"),
+    )
+    .await;
+    let third = archive.len().div_ceil(3);
+    for (index, chunk) in archive.chunks(third).enumerate() {
+        let (status, answer) = image_chunk(
+            daemon,
+            digest,
+            index * third,
+            chunk,
+            &format!("01JIMAGEUPLOAD-CHUNK-{tag}{index}"),
+        )
+        .await;
+        assert_eq!(status, 200, "{answer}");
+        assert_eq!(
+            answer["result"]["received_bytes"],
+            index * third + chunk.len(),
+            "{answer}"
+        );
+    }
+    complete_image(daemon, digest, &format!("01JIMAGEUPLOAD-COMPLETE-{tag}")).await
+}
+
+/// Requires `digest` to be no record of this subject.
+async fn expect_no_image(daemon: &Daemon, digest: &str, request_id: &str) {
+    expect_error_at(
+        &daemon
+            .call("GET", &format!("/v1/images/{digest}"), request_id, None)
+            .await,
+        404,
+        "image.not-found",
+        "digest",
+    );
+}
+
+/// The names in `directory`, sorted; none when it does not exist.
+fn names_in(directory: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(directory)
+        .map(|entries| {
+            entries
+                .map(|entry| {
+                    entry
+                        .expect("a directory entry")
+                        .file_name()
+                        .to_string_lossy()
+                        .into_owned()
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
+/// The portable lane: no confinement, so the open proves no run on an image and publishes no
+/// `image.archive`. A digest of the wrong form is `image.digest-invalid` (422) before the fact,
+/// and a create and an exec start naming an image are `image.archive-unserved` (501) at their
+/// member, each recorded refused before dispatch.
+async fn check_images_unserved(daemon: &Daemon, workspace: &str, machine: &Value) -> usize {
+    let mut passed = 0;
+    assert!(
+        machine["result"]["facts"].get("image.archive").is_none(),
+        "{machine}"
+    );
+    passed += 1;
+    let invalid = daemon
+        .call(
+            "POST",
+            "/v1/images",
+            "req_image_invalid",
+            Some(&mutation(
+                "01JIMAGEPORTABLEINVALID",
+                &json!({ "digest": "sha256:ABC", "size_bytes": 1 }),
+            )),
+        )
+        .await;
+    expect_error_at(&invalid, 422, "image.digest-invalid", "digest");
+    passed += 1;
+    let unserved = daemon
+        .call(
+            "POST",
+            "/v1/images",
+            "req_image_unserved",
+            Some(&mutation(
+                "01JIMAGEPORTABLEUNSERVED",
+                &json!({ "digest": PROBE_IMAGE_DIGEST, "size_bytes": 1 }),
+            )),
+        )
+        .await;
+    expect_error_at(&unserved, 501, "image.archive-unserved", "digest");
+    assert_eq!(
+        ledger_row(
+            daemon,
+            "01JIMAGEPORTABLEUNSERVED",
+            "req_image_unserved_ledger"
+        )
+        .await["state"],
+        RECORDED_BY_THE_DAEMON
+    );
+    passed += 1;
+    let snapshot = text(&machine["result"]["snapshot"]);
+    let mut start = ExecInput::new(workspace, &snapshot, &["/bin/probe"], true).build();
+    start["image"] = json!({ "digest": PROBE_IMAGE_DIGEST });
+    let refused = daemon
+        .call(
+            "POST",
+            "/v1/execs",
+            "req_image_start_unserved",
+            Some(&mutation("01JIMAGEPORTABLESTART", &start)),
+        )
+        .await;
+    expect_error_at(&refused, 501, "image.archive-unserved", "image");
+    assert_eq!(
+        ledger_row(daemon, "01JIMAGEPORTABLESTART", "req_image_start_ledger").await["state"],
+        RECORDED_BY_THE_DAEMON
+    );
+    passed += 1;
+    passed
+}
+
+/// The delegated cases, against a daemon started with `--image-store` on `store`.
+#[allow(clippy::too_many_lines)] // One case after another, each against the same daemon.
+async fn check_confined_images(
+    daemon: &Daemon,
+    workspace: &str,
+    machine: &Value,
+    store: &Path,
+    program: &[u8],
+) -> usize {
+    let mut passed = 0;
+    let snapshot = text(&machine["result"]["snapshot"]);
+
+    // The fact states the store's bounds, each at most its wire constant.
+    let fact = &machine["result"]["facts"]["image.archive"];
+    for (member, most) in [
+        ("max_archive_bytes", 104_857_600_u64),
+        ("max_unpacked_bytes", 1_073_741_824),
+        ("max_entries", 65_536),
+    ] {
+        let stated = fact[member].as_u64().unwrap_or(0);
+        assert!(stated > 0 && stated <= most, "{member}: {fact}");
+    }
+    println!("{}: executed", IMAGE_DELEGATED_NAMES[0]);
+    passed += 1;
+
+    // An archive uploaded in three chunks under its own digest completes to an available record
+    // that states the digest.
+    let archive = ImageTar::default()
+        .directory("bin")
+        .file("bin/probe", 0o755, program)
+        .directory("etc")
+        .file("etc/os-release", 0o644, IMAGE_OS_RELEASE.as_bytes())
+        .gzip();
+    let digest = image_digest(&archive);
+    let (status, completed) = upload_image(daemon, &digest, &archive, "A").await;
+    assert_eq!(status, 200, "{completed}");
+    let record = &completed["result"];
+    assert_eq!(record["digest"], digest.as_str(), "{completed}");
+    assert_eq!(record["state"], "available", "{completed}");
+    assert_eq!(record["size_bytes"], archive.len(), "{completed}");
+    assert_eq!(record["received_bytes"], archive.len(), "{completed}");
+    assert_eq!(record["entries"], 4, "{completed}");
+    let (status, read) = daemon
+        .call(
+            "GET",
+            &format!("/v1/images/{digest}"),
+            "req_image_get",
+            None,
+        )
+        .await;
+    assert_eq!((status, &read["result"]), (200, record), "{read}");
+    println!("{}: executed", IMAGE_DELEGATED_NAMES[1]);
+    passed += 1;
+
+    // An exec on it reads the archive's `/etc/os-release`, not the host's, and its record states
+    // the digest it ran on.
+    let mut start = ExecInput::new(
+        workspace,
+        &snapshot,
+        &["/bin/probe", "cat", "/etc/os-release"],
+        true,
+    )
+    .build();
+    start["image"] = json!({ "digest": digest });
+    let (status, ran) = daemon
+        .call(
+            "POST",
+            "/v1/execs",
+            "req_image_exec",
+            Some(&mutation("01JIMAGEEXECOSRELEASE", &start)),
+        )
+        .await;
+    assert_eq!(status, 200, "{ran}");
+    assert_eq!(ran["result"]["state"], "exited", "{ran}");
+    assert_eq!(ran["result"]["exit"]["code"], 0, "{ran}");
+    assert_eq!(
+        ran["result"]["applied"]["image"],
+        json!({ "digest": digest }),
+        "{ran}"
+    );
+    let stdout = read_output(daemon, &text(&ran["result"]["id"]), "stdout").await;
+    assert_eq!(decoded(&stdout), IMAGE_OS_RELEASE.as_bytes(), "{stdout}");
+    assert_ne!(
+        std::fs::read_to_string("/etc/os-release").unwrap_or_default(),
+        IMAGE_OS_RELEASE
+    );
+    println!("{}: executed", IMAGE_DELEGATED_NAMES[2]);
+    passed += 1;
+
+    // The same bytes under another digest: the complete names the digest it observed, and
+    // nothing is left of that record, its bytes or a tree.
+    let other = image_digest(b"another archive");
+    let (status, mismatch) = upload_image(daemon, &other, &archive, "B").await;
+    assert_eq!(status, 422, "{mismatch}");
+    assert_eq!(
+        mismatch["error"]["code"], "image.digest-mismatch",
+        "{mismatch}"
+    );
+    assert_eq!(
+        mismatch["error"]["message"],
+        format!(
+            "The archive's digest is {digest}, not the digest the create named; the image and \
+             its bytes were removed."
+        ),
+        "{mismatch}"
+    );
+    expect_no_image(daemon, &other, "req_image_mismatch_gone").await;
+    assert!(names_in(&store.join("staging")).is_empty(), "staging");
+    assert_eq!(
+        names_in(&store.join("trees")),
+        vec![digest.trim_start_matches("sha256:").to_owned()]
+    );
+    let (status, listed) = daemon
+        .call("GET", "/v1/images", "req_image_list", None)
+        .await;
+    assert_eq!(status, 200, "{listed}");
+    assert_eq!(listed["result"]["items"], json!([record]), "{listed}");
+    println!("{}: executed", IMAGE_DELEGATED_NAMES[3]);
+    passed += 1;
+
+    // A chunk at an offset other than the bytes received is refused, and the record stays; a delete
+    // of the receiving record removes its upload.
+    let pending = image_digest(b"a pending archive");
+    create_image(daemon, &pending, 1024, "01JIMAGECREATEPENDING").await;
+    let (status, first) =
+        image_chunk(daemon, &pending, 0, &[0; 512], "01JIMAGECHUNKPENDING0").await;
+    assert_eq!(status, 200, "{first}");
+    expect_error_at(
+        &image_chunk(daemon, &pending, 0, &[0; 512], "01JIMAGECHUNKPENDINGX").await,
+        409,
+        "image.chunk-out-of-order",
+        "offset",
+    );
+    let (status, kept) = daemon
+        .call(
+            "GET",
+            &format!("/v1/images/{pending}"),
+            "req_image_pending",
+            None,
+        )
+        .await;
+    assert_eq!(status, 200, "{kept}");
+    assert_eq!(kept["result"]["received_bytes"], 512, "{kept}");
+    let (status, dropped) = delete_image(daemon, &pending, "01JIMAGEDELETEPENDINGUPLOAD").await;
+    assert_eq!(status, 200, "{dropped}");
+    assert!(names_in(&store.join("staging")).is_empty(), "staging");
+    println!("{}: executed", IMAGE_DELEGATED_NAMES[4]);
+    passed += 1;
+
+    // A delete while a run uses the image is `image.in-use` (409); once the run ended the delete
+    // succeeds and the tree is gone.
+    let mut held = ExecInput::new(workspace, &snapshot, &["/bin/probe", "sleep", "30"], false)
+        .timeout_ms(2000)
+        .build();
+    held["image"] = json!({ "digest": digest });
+    let (status, running) = daemon
+        .call(
+            "POST",
+            "/v1/execs",
+            "req_image_held",
+            Some(&mutation("01JIMAGEEXECHELDBYRUN", &held)),
+        )
+        .await;
+    assert_eq!(status, 202, "{running}");
+    let refused = delete_image(daemon, &digest, "01JIMAGEDELETEWHILEHELD").await;
+    expect_error_at(&refused, 409, "image.in-use", "image");
+    let ended = wait_for_exec_terminal(daemon, &text(&running["result"]["id"])).await;
+    assert_ne!(ended["result"]["state"], "exited", "{ended}");
+    let (status, deleted) = delete_image(daemon, &digest, "01JIMAGEDELETEAFTERRUN").await;
+    assert_eq!(status, 200, "{deleted}");
+    assert_eq!(deleted["result"]["absent"], true, "{deleted}");
+    expect_no_image(daemon, &digest, "req_image_deleted_gone").await;
+    assert!(names_in(&store.join("trees")).is_empty(), "trees");
+    println!("{}: executed", IMAGE_DELEGATED_NAMES[5]);
+    passed += 1;
+
+    // An archive with a `..` component is refused naming the entry, and nothing is left.
+    let escaping = ImageTar::default()
+        .file("../escape", 0o644, b"outside\n")
+        .gzip();
+    let escaping_digest = image_digest(&escaping);
+    let (status, refused) = upload_image(daemon, &escaping_digest, &escaping, "C").await;
+    assert_eq!(status, 422, "{refused}");
+    assert_eq!(refused["error"]["code"], "image.entry-refused", "{refused}");
+    assert!(
+        text(&refused["error"]["message"]).contains("../escape"),
+        "{refused}"
+    );
+    expect_no_image(daemon, &escaping_digest, "req_image_escape_gone").await;
+    assert!(names_in(&store.join("staging")).is_empty(), "staging");
+    assert!(names_in(&store.join("trees")).is_empty(), "trees");
+    assert!(
+        !store.join("escape").exists()
+            && !store.parent().expect("a parent").join("escape").exists()
+    );
+    println!("{}: executed", IMAGE_DELEGATED_NAMES[6]);
+    passed += 1;
+    passed
+}
+
+/// Images (ADR 0055) through the shipped daemon, started with `--image-store` on a private
+/// directory. Portable: [`check_images_unserved`]. Delegated: [`check_confined_images`], on an
+/// image whose program `cc` links statically; without `cc`, or where the open withheld the fact,
+/// each delegated case prints its `ABSENT` line and nothing is counted or reported passed
+/// (invariant 3).
+#[tokio::test(flavor = "multi_thread")]
+async fn runtime_clean_room_runs_on_images() {
+    const PART: &str = "images";
+    let delegated = DelegatedCgroup::acquire();
+    let temporary = clean_room("substrate-images-");
+    let stores = clean_room("substrate-image-store-");
+    let store = stores.path().join("images");
+    std::fs::create_dir(&store).expect("the store directory");
+    std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o700))
+        .expect("an owner-private store");
+    let program = if delegated.is_some() {
+        match image_program(stores.path()) {
+            Ok(program) => Some(program),
+            Err(cause) => {
+                for name in IMAGE_DELEGATED_NAMES {
+                    println!("{name}: ABSENT ({cause})");
+                }
+                return;
+            }
+        }
+    } else {
+        None
+    };
+    let extra = vec!["--image-store".to_owned(), store.display().to_string()];
+    let daemon = Daemon::start_with_arguments(
+        temporary.path(),
+        delegated.as_ref().map(DelegatedCgroup::path),
+        &[],
+        &[],
+        &[],
+        false,
+        &[],
+        &extra,
+    )
+    .await;
+    let (status, machine) = daemon
+        .call("GET", "/v1/machine", "req_image_machine", None)
+        .await;
+    assert_eq!(status, 200, "{machine}");
+    let workspace = create_empty_workspace(&daemon, "01JIMAGEWORKSPACE0001", "req_image_ws").await;
+    let passed = match &program {
+        None => check_images_unserved(&daemon, &workspace, &machine).await,
+        Some(_) if machine["result"]["facts"].get("image.archive").is_none() => {
+            for name in IMAGE_DELEGATED_NAMES {
+                println!("{name}: ABSENT (the open withheld image.archive)");
+            }
+            daemon.close().await;
+            return;
+        }
+        Some(program) => {
+            check_confined_images(&daemon, &workspace, &machine, &store, program).await
+        }
+    };
+    daemon.close().await;
+    IMAGE_CASES.assert_passed(PART, passed, delegated.is_some());
+}
+
+// ---------------------------------------------------------------------------------------------
 // The lane
 // ---------------------------------------------------------------------------------------------
 
 /// The predecessor printed its case count; the port asserts it, so a case cannot vanish quietly.
-const PORTABLE_CASES: usize = 150;
-const DELEGATED_CASES: usize = 231;
+const PORTABLE_CASES: usize = 160;
+const DELEGATED_CASES: usize = 244;
 
 /// The cases one test function of a lane executes.
 ///
@@ -9536,8 +10232,8 @@ struct LaneCases {
 
 /// [`runtime_clean_room_drives_the_shipped_daemon_over_its_unix_socket`].
 const JOURNEY_CASES: LaneCases = LaneCases {
-    portable: 132,
-    delegated: 179,
+    portable: 138,
+    delegated: 185,
 };
 /// [`runtime_clean_room_serves_waited_execs_past_the_retained_bound`]. An exec runs only confined,
 /// so the portable lane has neither exec-retention case.
@@ -9573,6 +10269,14 @@ const LOCAL_ENDPOINT_CASES: LaneCases = LaneCases {
     portable: 3,
     delegated: 9,
 };
+/// [`runtime_clean_room_runs_on_images`]: the absent fact, the lexical digest and the two unserved
+/// refusals on the portable lane, and on the delegated lane the fact, the chunked upload, a run on
+/// the image, the digest mismatch, the chunk out of order, the delete while held and the archive
+/// with a `..` component (ADR 0055).
+const IMAGE_CASES: LaneCases = LaneCases {
+    portable: 4,
+    delegated: 7,
+};
 
 // The parts are the whole lane: this file does not compile when their counts and a lane's
 // inventory disagree.
@@ -9584,6 +10288,7 @@ const _: () = assert!(
         + GIT_ROOT_CASES.portable
         + EXEC_LIST_CASES.portable
         + LOCAL_ENDPOINT_CASES.portable
+        + IMAGE_CASES.portable
         == PORTABLE_CASES,
     "the portable counts of the lane's test functions do not sum to PORTABLE_CASES"
 );
@@ -9595,6 +10300,7 @@ const _: () = assert!(
         + GIT_ROOT_CASES.delegated
         + EXEC_LIST_CASES.delegated
         + LOCAL_ENDPOINT_CASES.delegated
+        + IMAGE_CASES.delegated
         == DELEGATED_CASES,
     "the delegated counts of the lane's test functions do not sum to DELEGATED_CASES"
 );
@@ -9819,7 +10525,7 @@ const NAMESPACE_DESTROY: Duration = Duration::from_mins(3);
 /// page it runs the eight cases the wire alone can set up ([`check_root_page`]); a FIFO, a
 /// symbolic link and `.git` at the root are absent here, because no route of this lane makes one.
 /// Of design 37 it runs the one case that both executable-list facts are absent.
-const NAMESPACE_CASES: usize = 65;
+const NAMESPACE_CASES: usize = 71;
 
 /// The shipped daemon over the Kubernetes namespace driver, through its Unix socket: the same
 /// wire the other lanes assert, against a cluster. Unset, the lane is absent: nothing runs and

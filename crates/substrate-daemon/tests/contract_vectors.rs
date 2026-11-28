@@ -187,6 +187,7 @@ impl VectorDriver {
                     local_endpoint_key: None,
                 },
                 applied: Some(AppliedConfinement {
+                    image: None,
                     requires: None,
                     writable_roots: Vec::new(),
                     workspace_access: substrate_wire::WorkspaceAccess::ReadWrite,

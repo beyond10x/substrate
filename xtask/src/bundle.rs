@@ -47,6 +47,7 @@ use crate::report::Report;
 mod confinement_facts;
 mod exec_lists;
 mod host_process;
+mod images;
 mod local_endpoints;
 mod namespace_driver;
 mod omitted_entries;
@@ -904,6 +905,10 @@ fn check_classification(version: &str, released: &Tree, failures: &mut Vec<Strin
 /// this catches; the entries are the acceptance list of the story that cut the bundle.
 fn check_additions(version: &str, released: &Tree, failures: &mut Vec<String>) {
     check_standing_additions(version, released, failures);
+    if images::binds(version) {
+        images::check_introduction(released, failures);
+        return;
+    }
     if local_endpoints::binds(version) {
         local_endpoints::check_introduction(released, failures);
         return;
@@ -988,6 +993,10 @@ fn check_standing_additions(version: &str, released: &Tree, failures: &mut Vec<S
     // ADR 0054 binds every bundle from `0.30.0` on.
     if local_endpoints::applies_to(version) {
         local_endpoints::check(version, released, failures);
+    }
+    // ADR 0055 binds every bundle from `0.31.0` on.
+    if images::applies_to(version) {
+        images::check(released, failures);
     }
 }
 
@@ -5984,7 +5993,7 @@ mod tests {
                 .unwrap_or_else(|error| panic!("{}: {error}", bundle.display()));
             checked += 1;
         }
-        assert_eq!(checked, 30, "every released bundle must be checked");
+        assert_eq!(checked, 31, "every released bundle must be checked");
     }
 
     /// Class, the other half: if a parameter's name is not a discriminator, then renaming one is

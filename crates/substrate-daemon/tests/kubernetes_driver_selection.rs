@@ -38,6 +38,8 @@ use tower::ServiceExt as _;
 
 #[path = "../../../test-support/ports.rs"]
 mod ports;
+#[path = "../../../test-support/readiness.rs"]
+mod readiness;
 use ports::unused_address;
 
 /// Sets one host-only declaration on a configuration.
@@ -169,8 +171,8 @@ async fn an_unopened_namespace_driver_is_served_with_every_driver_fact_absent() 
         .expect("write kubeconfig");
     let socket = base.join("other/api.sock");
     let daemon = tokio::spawn(serve(config(&base, path)));
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !socket.exists() {
+    let deadline = Instant::now() + readiness::DAEMON_READINESS;
+    while !readiness::unix_socket_accepts(&socket).await {
         assert!(
             !daemon.is_finished(),
             "the daemon stopped: {:?}",

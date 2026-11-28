@@ -42,6 +42,7 @@ fn delegated_cgroup_root() -> Option<PathBuf> {
 
 fn exec_input(snapshot: &str, script: &str) -> ExecStartInput {
     ExecStartInput {
+        image: None,
         writable_roots: vec![WritableRoot::Host(WritableHostRoot {
             host: NAME.to_owned(),
             mount: MOUNT.to_owned(),

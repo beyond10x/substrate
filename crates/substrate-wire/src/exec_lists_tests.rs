@@ -111,6 +111,7 @@ fn a_start_without_the_lists_keeps_its_bytes_and_an_empty_deny_list_is_not_writt
 
 fn applied(allow: Option<Vec<String>>, deny: Vec<String>) -> AppliedConfinement {
     AppliedConfinement {
+        image: None,
         capability_snapshot: digest(),
         cgroup: None,
         filesystem: AppliedFilesystem::WorkspaceReadWriteSystemReadOnly,
