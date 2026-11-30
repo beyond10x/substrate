@@ -14,11 +14,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   `env`, `restart`, `limits`, labels and apertures) and an operation id; `get_workload`,
   `list_workloads`, `stop_workload`, `start_workload`, `delete_workload` and `workload_logs` call
   the other routes, and `workload_events` reads the `workload.*` events of one workload from a
-  page of the event feed. Every mutation is keyed and replays its stored outcome on a retry.
-  `WorkloadRestart`, `WorkloadState` and `WorkloadExitCause` are `#[non_exhaustive]`;
-  `WorkloadRestart` has the one variant `Never`. `Machine::workload_supervised()` reads the fact.
-  `Refusal` gains `status`, the HTTP status of a refusal the daemon answered (`None` for one read
-  from the operation ledger).
+  page of the event feed, with the cursor after the page and its `through_sequence`. Every
+  mutation is keyed and replays its stored outcome on a retry. `WorkloadRestart`,
+  `WorkloadState` and `WorkloadExitCause` are `#[non_exhaustive]`; `WorkloadRestart` has the one
+  variant `Never`. `Machine::workload_supervised()` reads the fact.
 - Contract bundle `substrate-wire/0.33.0` (ADR 0056, first slice), which the daemon and the Rust
   SDK advertise. It adds seven routes and keeps the 51 routes of `0.32.0`. It publishes workloads:
   a long-lived run of one program from one image, confined exactly as an exec on the host driver
@@ -105,6 +104,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Changed
 
+- The Rust SDK's `Refusal` has the member `status`, its HTTP status, and its derived equality
+  compares it. A refusal the daemon answered carries the status it was answered with. A refusal
+  read from the operation ledger (`Client::operation`, or the recovery of a lost answer) carries
+  the status the wire's per-code refusal tables publish for its code, so it compares equal to
+  the same operation's direct refusal; it is `None` for a code no table names. The serialized
+  `Refusal` omits `status` when it is `None`.
 - The daemon's Unix socket path names a socket that already listens and is mode `0600`: the
   socket is bound, listening and restricted at a staging name in the same directory and then
   renamed onto the path, so a client finds no path or one that accepts a connection. The test

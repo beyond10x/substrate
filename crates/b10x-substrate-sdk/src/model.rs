@@ -527,8 +527,12 @@ pub struct Refusal {
     pub retriable: bool,
     pub address: Option<String>,
     pub operation_id: Option<String>,
-    /// The HTTP status the refusal was answered with; `None` for a refusal read from the
-    /// operation ledger, which stores no status.
+    /// The HTTP status of the refusal. A refusal the daemon answered carries the status it was
+    /// answered with. A refusal read from the operation ledger (`Client::operation`, or the
+    /// recovery of a lost answer) carries the status published for its code, by the wire's
+    /// per-code tables or by the advertised bundle: the daemon's store keeps the status, but the
+    /// wire's operation record does not answer it. `None` for a ledger refusal of a code neither
+    /// publishes a status for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<u16>,
 }
@@ -536,15 +540,123 @@ pub struct Refusal {
 impl From<substrate_wire::ErrorDetail> for Refusal {
     fn from(value: substrate_wire::ErrorDetail) -> Self {
         Self {
+            status: published_status(&value.code),
             class: value.class.into(),
             code: value.code,
             message: value.message,
             retriable: value.retriable,
             address: value.address,
             operation_id: value.operation,
-            status: None,
         }
     }
+}
+
+/// Every `(code, status)` the wire's per-code refusal tables publish, family by family, then
+/// the codes the advertised bundle publishes a status for and no wire table names.
+fn published_statuses() -> impl Iterator<Item = (&'static str, u16)> {
+    use substrate_wire as wire;
+    let workloads = wire::WORKLOAD_REFUSALS
+        .iter()
+        .map(|row| (row.code, row.status));
+    let images = wire::IMAGE_REFUSALS
+        .iter()
+        .chain(&wire::OCI_IMAGE_REFUSALS)
+        .map(|row| (row.code, row.status));
+    let exec_fields = wire::EXEC_FIELD_REFUSALS
+        .iter()
+        .map(|row| (row.code, row.status));
+    let processes = wire::PROCESS_REFUSALS
+        .iter()
+        .chain(&wire::PROCESS_SHARED_REFUSALS)
+        .map(|row| (row.code, row.status));
+    let unserved = wire::DRIVER_UNSERVED_REFUSALS
+        .iter()
+        .chain(&wire::CONFINEMENT_UNSERVED_REFUSALS)
+        .map(|row| (row.code, wire::UnservedRefusal::STATUS));
+    let exec_lists = wire::EXEC_LIST_REFUSALS
+        .iter()
+        .map(|row| (row.code, row.status));
+    let starts = wire::WORKDIR_REFUSALS
+        .iter()
+        .chain(&wire::APERTURE_LIST_REFUSALS)
+        .chain(&wire::LOCAL_ENDPOINT_REFUSALS)
+        .chain(&wire::WRITABLE_ROOT_REFUSALS)
+        .map(|row| (row.code, row.status));
+    workloads
+        .chain(images)
+        .chain(exec_fields)
+        .chain(processes)
+        .chain(unserved)
+        .chain(exec_lists)
+        .chain(starts)
+        .chain(BUNDLE_STATUSES.iter().copied())
+}
+
+/// The status of each refusal code that no table of the wire crate names, as the advertised
+/// bundle publishes it: in each HTTP vector that answers the code, and in `refusals.json`. A test
+/// compares every row with both, and fails on a code of either that no table names.
+const BUNDLE_STATUSES: [(&str, u16); 54] = [
+    ("delegated-context.absent", 422),
+    ("delegated-context.audience-mismatch", 422),
+    ("delegated-context.expired", 422),
+    ("delegated-context.grant-conflict", 409),
+    ("delegated-context.malformed", 422),
+    ("delegated-context.signature-invalid", 422),
+    ("delegated-context.subject-mismatch", 422),
+    ("delegated-context.unknown-key", 422),
+    ("event.cursor-invalid", 409),
+    ("event.source-mismatch", 409),
+    ("exec.aperture-ceiling-in-request", 422),
+    ("exec.aperture-destination-in-request", 422),
+    ("exec.aperture-mode-mismatch", 422),
+    ("exec.aperture-undeclared", 501),
+    ("exec.capacity", 507),
+    ("exec.egress-apertures-unserved", 501),
+    ("exec.metrics-not-requested", 409),
+    ("exec.network-unserved", 501),
+    ("exec.output-unrecorded", 409),
+    ("exec.read-only-root-absent", 422),
+    ("exec.read-only-root-invalid", 422),
+    ("exec.read-only-root-not-a-directory", 422),
+    ("exec.sandbox-unavailable", 501),
+    ("operation.ledger-capacity", 507),
+    ("operation.request-conflict", 409),
+    ("operation.result-limit", 429),
+    ("request.body-limit", 429),
+    ("request.schema-invalid", 422),
+    ("resource.not-found", 404),
+    ("session.already-attached", 409),
+    ("session.attachment-capacity", 429),
+    ("session.authority-absent", 401),
+    ("session.authority-expired", 401),
+    ("session.authority-redeemed", 409),
+    ("session.authority-unbound", 401),
+    ("session.capture-disallowed", 403),
+    ("session.capture-unserved", 501),
+    ("session.confinement-unavailable", 501),
+    ("session.limit-unserved", 429),
+    ("session.not-attachable", 409),
+    ("session.pty-exhausted", 429),
+    ("session.pty-failed", 500),
+    ("session.stdin-missing", 500),
+    ("session.unserved", 501),
+    ("session.wait-invalid", 422),
+    ("session.window-invalid", 422),
+    ("snapshot.materialization-limit", 507),
+    ("workspace.already-exists", 409),
+    ("workspace.capacity", 507),
+    ("workspace.driver-failed", 500),
+    ("workspace.path-depth", 422),
+    ("workspace.path-escape", 422),
+    ("workspace.read-limit", 429),
+    ("workspace.write-limit", 429),
+];
+
+/// The status published for `code`, or `None` where neither a wire table nor the bundle names it.
+pub(crate) fn published_status(code: &str) -> Option<u16> {
+    published_statuses()
+        .find(|(tabled, _)| *tabled == code)
+        .map(|(_, status)| status)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1064,21 +1176,138 @@ impl TryFrom<Event> for WorkloadEvent {
     }
 }
 
-/// The events of one workload on one page of the event feed, and the cursor that follows the
-/// page whether or not it held one of them.
+/// The events of one workload on one page of the event feed, with the cursor that follows the
+/// page and the last sequence the page read through, whether or not it held one of them: an
+/// empty page whose `through_sequence` did not move says the follower is caught up.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct WorkloadEventPage {
     pub events: Vec<WorkloadEvent>,
     pub next_cursor: String,
+    pub through_sequence: u64,
 }
 
 #[cfg(test)]
 mod tests {
-    use super::Machine;
+    use super::{Machine, Refusal, published_status};
+    use std::collections::{BTreeMap, BTreeSet};
     use substrate_wire::{
         CapabilityFacts, CapabilitySnapshot, ConfinementFamily, ConfinementProperty, HostDriverKind,
     };
+
+    /// The refusal codes the advertised bundle publishes a status for that the SDK gives none:
+    /// a refusal of one of them read from the operation ledger has `status: None`.
+    const UNTABLED_CODES: &[&str] = &[];
+
+    /// Every `(code, status)` the advertised bundle publishes, once per pair: each HTTP vector
+    /// that answers a refusal, and each row of `refusals.json` that names a status (a row whose
+    /// status is `null` arrives as a frame, never as an HTTP answer).
+    fn bundle_refusals() -> BTreeSet<(String, u16)> {
+        let bundle = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../contracts")
+            .join(substrate_wire::ADVERTISED_CONTRACT_BUNDLE);
+        let read = |path: &std::path::Path| -> serde_json::Value {
+            serde_json::from_slice(&std::fs::read(path).expect("a bundle file"))
+                .expect("a JSON bundle file")
+        };
+        let status = |value: Option<&serde_json::Value>| {
+            value
+                .and_then(serde_json::Value::as_u64)
+                .map(|status| u16::try_from(status).expect("an HTTP status"))
+        };
+        let mut refusals = BTreeSet::new();
+        let vectors = bundle.join("vectors/http");
+        for entry in std::fs::read_dir(&vectors).expect("the bundle's HTTP vectors") {
+            let vector = read(&entry.expect("a vector entry").path());
+            let response = &vector["expected"]["response"];
+            if let (Some(code), Some(status)) = (
+                response
+                    .pointer("/body/error/code")
+                    .and_then(serde_json::Value::as_str),
+                status(response.get("status")),
+            ) {
+                refusals.insert((code.to_owned(), status));
+            }
+        }
+        let register = read(&bundle.join("refusals.json"));
+        for row in register["refusals"]
+            .as_array()
+            .expect("the refusal register")
+        {
+            if let (Some(code), Some(status)) = (row["code"].as_str(), status(row.get("status"))) {
+                refusals.insert((code.to_owned(), status));
+            }
+        }
+        assert!(!refusals.is_empty(), "no refusal under {bundle:?}");
+        refusals
+    }
+
+    /// A refusal read from the operation ledger carries no status on the wire; the SDK fills it
+    /// from the wire's per-code tables and, for a code no wire table names, from its own table of
+    /// the bundle's statuses. Each status is the one the bundle publishes for that code, in every
+    /// vector and in the register. A code the bundle publishes a status for that the SDK gives
+    /// none is listed by name in [`UNTABLED_CODES`], so a new one fails here until it is tabled
+    /// or listed.
+    #[test]
+    fn a_ledger_refusal_carries_the_status_its_code_is_published_with() {
+        let mut untabled = BTreeSet::new();
+        let mut statuses: BTreeMap<String, BTreeSet<u16>> = BTreeMap::new();
+        for (code, status) in bundle_refusals() {
+            statuses.entry(code).or_default().insert(status);
+        }
+        for (code, published) in &statuses {
+            let refusal = Refusal::from(substrate_wire::ErrorDetail {
+                class: substrate_wire::ErrorClass::Refused,
+                code: code.clone(),
+                message: String::new(),
+                retriable: false,
+                address: None,
+                operation: None,
+            });
+            match refusal.status {
+                Some(status) => assert_eq!(
+                    published,
+                    &BTreeSet::from([status]),
+                    "{code}: the SDK's status is the one the bundle publishes"
+                ),
+                None => {
+                    untabled.insert(code.as_str());
+                }
+            }
+        }
+        assert_eq!(
+            untabled,
+            UNTABLED_CODES.iter().copied().collect::<BTreeSet<_>>(),
+            "the codes without a status"
+        );
+        assert_eq!(published_status("workload.unserved"), Some(501));
+    }
+
+    /// A code that several tables name has one status in all of them, so the table the SDK
+    /// reads first decides nothing; the SDK's own table holds only codes no wire table names,
+    /// each one the bundle publishes, so a code the wire crate tables later leaves it.
+    #[test]
+    fn every_tabled_code_has_one_status() {
+        let mut statuses: BTreeMap<&str, BTreeSet<u16>> = BTreeMap::new();
+        for (code, status) in super::published_statuses() {
+            statuses.entry(code).or_default().insert(status);
+        }
+        for (code, status) in &statuses {
+            assert_eq!(status.len(), 1, "{code} has the statuses {status:?}");
+        }
+        let wire: BTreeSet<&str> = super::published_statuses()
+            .take(super::published_statuses().count() - super::BUNDLE_STATUSES.len())
+            .map(|(code, _)| code)
+            .collect();
+        let published: BTreeSet<String> = bundle_refusals()
+            .into_iter()
+            .map(|(code, _)| code)
+            .collect();
+        for (code, _) in super::BUNDLE_STATUSES {
+            assert!(!wire.contains(&code), "{code} has a row in a wire table");
+            assert!(published.contains(code), "{code} is not in the bundle");
+        }
+    }
 
     fn machine(facts: CapabilityFacts) -> Machine {
         Machine::from(CapabilitySnapshot {

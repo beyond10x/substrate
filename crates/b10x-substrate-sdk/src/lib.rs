@@ -3016,6 +3016,58 @@ mod tests {
         .clone()
     }
 
+    /// A page of the event feed that holds no event of the workload still says how far the feed
+    /// was read: its `through_sequence` and `next_cursor` are the feed page's, so a follower
+    /// tells "caught up" from "not yet read".
+    #[tokio::test]
+    async fn a_workload_event_page_without_its_events_says_how_far_the_feed_was_read() {
+        let vector: Value = serde_json::from_str(include_str!(
+            "../../../contracts/substrate-wire/0.33.0/vectors/http/event-list.json"
+        ))
+        .expect("event list vector");
+        let body = vector
+            .pointer("/expected/response/body")
+            .expect("event list body")
+            .clone();
+        let through = body
+            .pointer("/result/through_seq")
+            .and_then(Value::as_u64)
+            .expect("through_seq");
+        let cursor = body
+            .pointer("/result/next_cursor")
+            .and_then(Value::as_str)
+            .expect("next_cursor")
+            .to_owned();
+        let temporary = crate::test_unix_socket::tempdir("daemon.sock");
+        let socket = temporary.path().join("daemon.sock");
+        let listener = UnixListener::bind(&socket).expect("bind fake daemon");
+        let machine = machine_answer();
+        let page = serde_json::to_vec(&body).expect("event page JSON");
+        let server = tokio::spawn(async move {
+            answer_one(
+                &listener,
+                "GET /v1/machine HTTP/1.1\r\n",
+                "200 OK",
+                &machine,
+            )
+            .await;
+            answer_one(&listener, "GET /v1/events?", "200 OK", &page).await;
+        });
+        let client = Client::builder()
+            .unix_socket(&socket)
+            .connect()
+            .await
+            .expect("connect fake daemon");
+        let page = client
+            .workload_events(VECTOR_WORKLOAD, None, 100)
+            .await
+            .expect("the feed page reads");
+        server.await.expect("fake daemon task");
+        assert!(page.events.is_empty(), "{page:?}");
+        assert_eq!(page.through_sequence, through);
+        assert_eq!(page.next_cursor, cursor);
+    }
+
     /// The deploy of the `0.33.0` deploy vector, built with the SDK's builder.
     fn vector_deploy(client: &Client) -> WorkloadBuilder {
         client

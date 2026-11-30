@@ -208,7 +208,8 @@ impl Client {
 
     /// The `workload.*` events of the workload `id` on one page of at most `limit` events of the
     /// subject's feed, from its start or after `cursor`. A follower reads the next page after the
-    /// page's `next_cursor`.
+    /// page's `next_cursor`; a page without an event of the workload still answers how far the
+    /// feed was read, its `through_sequence`.
     pub async fn workload_events(
         &self,
         id: impl AsRef<str>,
@@ -226,6 +227,7 @@ impl Client {
         Ok(WorkloadEventPage {
             events,
             next_cursor: page.next_cursor,
+            through_sequence: page.through_sequence,
         })
     }
 

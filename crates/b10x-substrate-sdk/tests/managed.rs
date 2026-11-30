@@ -1468,7 +1468,8 @@ async fn await_workload(client: &Client, id: &str, state: WorkloadState) -> Work
 }
 
 /// Follows the events of the workload `id` from `cursor` every [`WORKLOAD_POLL`] until one is
-/// `transition`, for at most [`WORKLOAD_DEADLINE`], and returns the cursor after it.
+/// `transition`, for at most [`WORKLOAD_DEADLINE`], and returns the cursor after the page that
+/// held it, so an event later on that page is not read again by the next call.
 async fn await_workload_event(
     client: &Client,
     id: &str,
