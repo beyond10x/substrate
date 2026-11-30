@@ -56,9 +56,9 @@ const DAEMON: &str = env!("CARGO_BIN_EXE_substrate-daemon");
 const CGROUP_EXEC: &str = env!("CARGO_BIN_EXE_substrate-cgroup-exec");
 const DAEMON_OVERRIDE_VARIABLE: &str = "SUBSTRATE_VECTORS_DAEMON";
 /// Pinned independently of the daemon implementation: the clean-room client verifies what ships.
-const ADVERTISED_CONTRACT: &str = "substrate-wire/0.32.0";
+const ADVERTISED_CONTRACT: &str = "substrate-wire/0.33.0";
 const ADVERTISED_CONTRACT_SHA256: &str =
-    "4b5de1da76d32245ce5ecca284745e570160d1a91d4ef89394456ff0002e6988";
+    "47ee3d642620e5b43630f38dbf7f5f30990872250cf4dedbdfced422901a5ac7";
 
 fn daemon_binary() -> PathBuf {
     std::env::var_os(DAEMON_OVERRIDE_VARIABLE).map_or_else(|| PathBuf::from(DAEMON), PathBuf::from)
@@ -843,6 +843,20 @@ impl Daemon {
             "substrate-daemon shutdown failed: {error}"
         );
         error
+    }
+
+    /// Kills the daemon with `SIGKILL`, as a crash would, so it cleans nothing up, and hands back
+    /// what it wrote to stderr.
+    async fn kill(mut self) -> String {
+        self.child.start_kill().expect("kill substrate-daemon");
+        tokio::time::timeout(SHUTDOWN_TIMEOUT, self.child.wait())
+            .await
+            .expect("substrate-daemon did not die")
+            .expect("substrate-daemon exit status");
+        tokio::time::timeout(SHUTDOWN_TIMEOUT, self.stderr)
+            .await
+            .map(Result::unwrap_or_default)
+            .unwrap_or_default()
     }
 }
 
@@ -2724,6 +2738,62 @@ async fn check_promoted_route_inventory(
             "request.schema-invalid",
         ),
         (
+            "workloads.deploy",
+            "POST",
+            "/v1/workloads".to_owned(),
+            Some(invalid_body),
+            422,
+            "request.schema-invalid",
+        ),
+        (
+            "workloads.list",
+            "GET",
+            "/v1/workloads?unexpected=1".to_owned(),
+            None,
+            422,
+            "request.schema-invalid",
+        ),
+        (
+            "workloads.get",
+            "GET",
+            "/v1/workloads/wl_missing?unexpected=1".to_owned(),
+            None,
+            422,
+            "request.schema-invalid",
+        ),
+        (
+            "workloads.stop",
+            "POST",
+            "/v1/workloads/wl_missing/stop".to_owned(),
+            Some(invalid_body),
+            422,
+            "request.schema-invalid",
+        ),
+        (
+            "workloads.start",
+            "POST",
+            "/v1/workloads/wl_missing/start".to_owned(),
+            Some(invalid_body),
+            422,
+            "request.schema-invalid",
+        ),
+        (
+            "workloads.delete",
+            "DELETE",
+            "/v1/workloads/wl_missing".to_owned(),
+            Some(invalid_body),
+            422,
+            "request.schema-invalid",
+        ),
+        (
+            "workloads.logs",
+            "GET",
+            "/v1/workloads/wl_missing/logs?unexpected=1".to_owned(),
+            None,
+            422,
+            "request.schema-invalid",
+        ),
+        (
             "exec.get",
             "GET",
             "/v1/execs/ex_missing?unexpected=1".to_owned(),
@@ -3043,7 +3113,7 @@ async fn check_promoted_route_inventory(
     let expected: BTreeSet<String> = {
         let registry = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../..")
-            .join("contracts/substrate-wire/0.32.0/operations.json");
+            .join("contracts/substrate-wire/0.33.0/operations.json");
         let document: Value = serde_json::from_slice(
             &std::fs::read(&registry).expect("promoted operation registry bytes"),
         )
@@ -10614,12 +10684,1018 @@ async fn runtime_clean_room_runs_on_images() {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Workloads (ADR 0056, first slice)
+// ---------------------------------------------------------------------------------------------
+
+/// The delegated cases of the workloads, each printing its own line, in the order they run.
+const WORKLOAD_DELEGATED_NAMES: [&str; 57] = [
+    "runtime workloads fact",
+    "runtime workloads deploy runs",
+    "runtime workloads applied image",
+    "runtime workloads applied run counter",
+    "runtime workloads deploy events",
+    "runtime workloads deploy replayed",
+    "runtime workloads deploy replayed lists one",
+    "runtime workloads cgroup pids",
+    "runtime workloads cgroup memory",
+    "runtime workloads cgroup swap",
+    "runtime workloads cgroup cpu",
+    "runtime workloads logs stdout",
+    "runtime workloads logs stderr",
+    "runtime workloads name taken",
+    "runtime workloads delete while running",
+    "runtime workloads delete refused leaves it running",
+    "runtime workloads no egress",
+    "runtime workloads no nested user namespace",
+    "runtime workloads cleared environment",
+    "runtime workloads never exits",
+    "runtime workloads exit event",
+    "runtime workloads never exits nonzero",
+    "runtime workloads aperture reaches its endpoint",
+    "runtime workloads aperture connect succeeds",
+    "runtime workloads no aperture connects nowhere",
+    "runtime workloads no aperture reaches no endpoint",
+    "runtime workloads undeclared aperture refused",
+    "runtime workloads undeclared aperture recorded",
+    "runtime workloads never restarts nothing",
+    "runtime workloads stop",
+    "runtime workloads stop cause",
+    "runtime workloads stop leaves no cgroup",
+    "runtime workloads stop events",
+    "runtime workloads stop when stopped",
+    "runtime workloads start after stop",
+    "runtime workloads start counts",
+    "runtime workloads start new run",
+    "runtime workloads start when running",
+    "runtime workloads logs survive a run",
+    "runtime workloads list",
+    "runtime workloads get absent",
+    "runtime workloads delete",
+    "runtime workloads delete removes the record",
+    "runtime workloads delete ends the ring",
+    "runtime workloads delete event",
+    "runtime workloads relaunched after a daemon restart",
+    "runtime workloads relaunch removed the old cgroup",
+    "runtime workloads relaunch new run",
+    "runtime workloads relaunch new cgroup",
+    "runtime workloads relaunch counts",
+    "runtime workloads relaunch cause",
+    "runtime workloads relaunch one cgroup",
+    "runtime workloads relaunch runs",
+    "runtime workloads relaunch event cause",
+    "runtime workloads restart leaves a stopped workload",
+    "runtime workloads restart counts no stopped workload",
+    "runtime workloads restart leaves no cgroup of a stopped workload",
+];
+
+/// How long a poll of a workload waits for a state, and how long after a daemon restart.
+const WORKLOAD_DEADLINE: Duration = Duration::from_secs(5);
+const WORKLOAD_RELAUNCH_DEADLINE: Duration = Duration::from_secs(10);
+/// The bound the function holds itself to, because the delegated lane's `cargo test` kills
+/// nothing.
+const WORKLOAD_FUNCTION_BOUND: Duration = Duration::from_mins(1);
+
+/// The delegated cases that ran, each printed as it ran.
+struct WorkloadCases(usize);
+
+impl WorkloadCases {
+    fn executed(&mut self, case: &str) {
+        let name = format!("runtime workloads {case}");
+        assert_eq!(
+            WORKLOAD_DELEGATED_NAMES.get(self.0),
+            Some(&name.as_str()),
+            "the cases run in the order WORKLOAD_DELEGATED_NAMES lists them"
+        );
+        println!("{name}: executed");
+        self.0 += 1;
+    }
+}
+
+/// The spec of the story: `env` `GREETING=hi`, restart `never`, 16 processes, 64 MiB and half a
+/// core.
+fn workload_spec(name: &str, digest: &str, argv: &[&str]) -> Value {
+    json!({
+        "name": name,
+        "image": { "digest": digest },
+        "argv": argv,
+        "env": { "GREETING": "hi" },
+        "restart": "never",
+        "limits": { "processes": 16, "memory_bytes": 67_108_864, "cpu_millicores": 500 },
+        "labels": {},
+    })
+}
+
+/// A keyed workload request under `operation`.
+async fn workload_mutation(
+    daemon: &Daemon,
+    method: &str,
+    path: &str,
+    operation: &str,
+    input: &Value,
+) -> (u16, Value) {
+    daemon
+        .call(
+            method,
+            path,
+            &format!("req_{operation}"),
+            Some(&mutation(operation, input)),
+        )
+        .await
+}
+
+/// Deploys `spec` under `operation`, requiring 201, and returns the record.
+async fn deploy_workload(daemon: &Daemon, operation: &str, spec: &Value) -> Value {
+    let (status, deployed) =
+        workload_mutation(daemon, "POST", "/v1/workloads", operation, spec).await;
+    assert_eq!(status, 201, "{deployed}");
+    deployed["result"].clone()
+}
+
+/// `POST /v1/workloads/{id}/<verb>` under `operation`, requiring 200, and returns the record.
+async fn workload_verb(daemon: &Daemon, id: &str, verb: &str, operation: &str) -> Value {
+    let (status, answered) = workload_mutation(
+        daemon,
+        "POST",
+        &format!("/v1/workloads/{id}/{verb}"),
+        operation,
+        &json!({}),
+    )
+    .await;
+    assert_eq!(status, 200, "{answered}");
+    answered["result"].clone()
+}
+
+async fn read_workload(daemon: &Daemon, id: &str) -> (u16, Value) {
+    daemon
+        .call(
+            "GET",
+            &format!("/v1/workloads/{id}"),
+            "req_workload_get",
+            None,
+        )
+        .await
+}
+
+/// Polls `id` every 100 ms until it is observed `state`; a missed deadline fails the case.
+async fn await_workload(daemon: &Daemon, id: &str, state: &str, deadline: Duration) -> Value {
+    let until = Instant::now() + deadline;
+    loop {
+        let (status, read) = read_workload(daemon, id).await;
+        assert_eq!(status, 200, "{read}");
+        if read["result"]["observed"]["state"] == state {
+            return read["result"].clone();
+        }
+        assert!(
+            Instant::now() < until,
+            "{id} is not {state} within {deadline:?}: {read}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+async fn workload_log(daemon: &Daemon, id: &str) -> (u16, Value) {
+    daemon
+        .call(
+            "GET",
+            &format!("/v1/workloads/{id}/logs"),
+            "req_workload_logs",
+            None,
+        )
+        .await
+}
+
+/// Polls the log of `id` until `holds` is true of its lines, and returns them.
+async fn await_log(daemon: &Daemon, id: &str, holds: impl Fn(&[Value]) -> bool) -> Vec<Value> {
+    let until = Instant::now() + WORKLOAD_DEADLINE;
+    loop {
+        let (status, log) = workload_log(daemon, id).await;
+        assert_eq!(status, 200, "{log}");
+        let lines = log["result"]["lines"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        if holds(&lines) {
+            return lines;
+        }
+        assert!(Instant::now() < until, "{id}: {log}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Whether `lines` hold `text` on `stream`, of run `run` when one is named.
+fn logged(lines: &[Value], stream: &str, text: &str, run: Option<u64>) -> bool {
+    lines.iter().any(|line| {
+        line["stream"] == stream
+            && line["text"].as_str().map(str::trim_end) == Some(text)
+            && run.is_none_or(|run| line["run"] == run)
+    })
+}
+
+/// The texts of the stdout lines of `lines`.
+fn stdout_texts(lines: &[Value]) -> Vec<String> {
+    lines
+        .iter()
+        .filter(|line| line["stream"] == "stdout")
+        .map(|line| text(&line["text"]).trim_end().to_owned())
+        .collect()
+}
+
+/// Every retained event of the resource `id`, oldest first.
+async fn workload_events(daemon: &Daemon, id: &str) -> Vec<Value> {
+    let mut events = Vec::new();
+    let mut path = "/v1/events?limit=100".to_owned();
+    for _ in 0..32 {
+        let (status, page) = daemon.call("GET", &path, "req_workload_events", None).await;
+        assert_eq!(status, 200, "{page}");
+        let items = page["result"]["items"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        if items.is_empty() {
+            return events;
+        }
+        events.extend(items.into_iter().filter(|event| event["resource"] == id));
+        path = format!(
+            "/v1/events?cursor={}&limit=100",
+            text(&page["result"]["next_cursor"])
+        );
+    }
+    panic!("the event list of {id} did not end within 32 pages");
+}
+
+fn transitions(events: &[Value]) -> Vec<String> {
+    events
+        .iter()
+        .map(|event| text(&event["transition"]))
+        .collect()
+}
+
+/// The position of the first `transition` in `events`.
+fn position(events: &[Value], transition: &str) -> Option<usize> {
+    events
+        .iter()
+        .position(|event| event["transition"] == transition)
+}
+
+/// The cgroup of the current run of `record`: `<cgroup root>/<applied.cgroup>`.
+fn run_cgroup(root: &Path, record: &Value) -> PathBuf {
+    root.join(text(&record["applied"]["cgroup"]))
+}
+
+/// The directories under the cgroup root that carry `id`.
+fn workload_cgroups(root: &Path, id: &str) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(root)
+        .expect("the cgroup root")
+        .filter_map(Result::ok)
+        .filter(|entry| entry.path().is_dir())
+        .filter_map(|entry| entry.file_name().to_str().map(str::to_owned))
+        .filter(|name| name.contains(id))
+        .collect();
+    names.sort();
+    names
+}
+
+fn control(cgroup: &Path, file: &str) -> String {
+    std::fs::read_to_string(cgroup.join(file))
+        .unwrap_or_else(|error| panic!("{}/{file}: {error}", cgroup.display()))
+        .trim()
+        .to_owned()
+}
+
+/// The members a stop of a stopped workload, or a start of a running one, leaves as they were.
+fn standing(record: &Value) -> Value {
+    json!({
+        "id": record["id"],
+        "desired": record["desired"],
+        "state": record["observed"]["state"],
+        "restarts": record["restarts"],
+        "last_exit": record["last_exit"],
+        "applied": record["applied"],
+    })
+}
+
+/// A Unix listener that counts the connections it accepts and closes each.
+struct CountingSocket {
+    accepted: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    server: Option<std::thread::JoinHandle<()>>,
+}
+
+impl CountingSocket {
+    fn serve(directory: &Path, name: &str) -> Self {
+        let listener =
+            std::os::unix::net::UnixListener::bind(directory.join(name)).expect("bind the socket");
+        listener.set_nonblocking(true).expect("non-blocking");
+        let accepted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (counting, stopping) = (
+            std::sync::Arc::clone(&accepted),
+            std::sync::Arc::clone(&stop),
+        );
+        let server = std::thread::spawn(move || {
+            while !stopping.load(std::sync::atomic::Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok(_) => {
+                        counting.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(5)),
+                }
+            }
+        });
+        Self {
+            accepted,
+            stop,
+            server: Some(server),
+        }
+    }
+
+    fn accepted(&self) -> usize {
+        self.accepted.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+impl Drop for CountingSocket {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(server) = self.server.take() {
+            let _ = server.join();
+        }
+    }
+}
+
+/// The portable cases: no fact, so a well-formed deploy is `workload.unserved` and recorded
+/// refused, while a deploy of the wrong shape is `request.schema-invalid` first (decision 10).
+async fn check_workloads_unserved(daemon: &Daemon, machine: &Value) -> usize {
+    let mut passed = 0;
+    assert!(
+        machine["result"]["facts"]
+            .get("workload.supervised")
+            .is_none(),
+        "{machine}"
+    );
+    passed += 1;
+    let spec = workload_spec("web", PROBE_IMAGE_DIGEST, &["/bin/probe", "say", "hello"]);
+    let refused = workload_mutation(
+        daemon,
+        "POST",
+        "/v1/workloads",
+        "01JWORKLOAD-UNSERVED",
+        &spec,
+    )
+    .await;
+    expect_error_at(&refused, 501, "workload.unserved", "workload");
+    passed += 1;
+    assert_eq!(
+        ledger_row(
+            daemon,
+            "01JWORKLOAD-UNSERVED",
+            "req_workload_unserved_ledger"
+        )
+        .await["state"],
+        RECORDED_BY_THE_DAEMON
+    );
+    passed += 1;
+    let mut timeout = spec.clone();
+    timeout["limits"]["timeout_ms"] = json!(1_000);
+    let mut restart = spec.clone();
+    restart["restart"] = json!("on-failure");
+    let mut lease = spec;
+    lease["lease_ttl"] = json!("60s");
+    for (tag, input) in [("TIMEOUT", timeout), ("RESTART", restart), ("LEASE", lease)] {
+        let answered = workload_mutation(
+            daemon,
+            "POST",
+            "/v1/workloads",
+            &format!("01JWORKLOAD-SHAPE-{tag}"),
+            &input,
+        )
+        .await;
+        expect_error(&answered, 422, "request.schema-invalid");
+        passed += 1;
+    }
+    passed
+}
+
+/// What the cases before a daemon restart leave for the cases after it.
+struct WorkloadRestart {
+    /// The running `say again` workload, the cgroup of its run and its deploy's operation.
+    running: String,
+    leftover: PathBuf,
+    deployed_by: String,
+    /// The stopped workload and its `restarts`.
+    stopped: String,
+    stopped_restarts: Value,
+    /// Every running workload, stopped before the second daemon closes.
+    live: Vec<String>,
+}
+
+/// The delegated cases against the first daemon, up to the restart.
+#[allow(clippy::too_many_lines)] // One case after another, each against the same daemon.
+async fn check_confined_workloads(
+    daemon: &Daemon,
+    machine: &Value,
+    root: &Path,
+    directory: &Path,
+    program: &[u8],
+    cases: &mut WorkloadCases,
+) -> WorkloadRestart {
+    assert_eq!(
+        machine["result"]["facts"]["workload.supervised"], true,
+        "{machine}"
+    );
+    cases.executed("fact");
+
+    let archive = ImageTar::default()
+        .directory("bin")
+        .file("bin/probe", 0o755, program)
+        .directory("etc")
+        .file("etc/os-release", 0o644, IMAGE_OS_RELEASE.as_bytes())
+        .file("etc/hosts", 0o644, b"127.0.0.1 localhost\n")
+        .gzip();
+    let digest = image_digest(&archive);
+    let (status, completed) = upload_image(daemon, &digest, &archive, "W").await;
+    assert_eq!(status, 200, "{completed}");
+    let spec = |name: &str, argv: &[&str]| workload_spec(name, &digest, argv);
+
+    // Deploy and run.
+    let web_spec = spec("web", &["/bin/probe", "say", "hello"]);
+    let deployed = deploy_workload(daemon, "01JWORKLOAD-DEPLOY-WEB", &web_spec).await;
+    let web = text(&deployed["id"]);
+    assert!(web.starts_with("wl_"), "{deployed}");
+    assert_eq!(deployed["desired"], "running", "{deployed}");
+    let running = await_workload(daemon, &web, "running", WORKLOAD_DEADLINE).await;
+    cases.executed("deploy runs");
+    assert_eq!(
+        running["applied"]["image"],
+        json!({ "digest": digest }),
+        "{running}"
+    );
+    cases.executed("applied image");
+    assert_eq!(running["applied"]["run"], 1, "{running}");
+    cases.executed("applied run counter");
+    let events = workload_events(daemon, &web).await;
+    let (deployed_at, running_at) = (
+        position(&events, "workload.deployed"),
+        position(&events, "workload.running"),
+    );
+    assert!(
+        deployed_at.is_some() && running_at.is_some() && deployed_at < running_at,
+        "{events:#?}"
+    );
+    for event in events.iter().take(2) {
+        assert_eq!(event["resource_kind"], "workload", "{event}");
+        assert_eq!(
+            event["cause"],
+            json!({ "kind": "operation", "operation": "01JWORKLOAD-DEPLOY-WEB" }),
+            "{event}"
+        );
+    }
+    cases.executed("deploy events");
+    let replayed = deploy_workload(daemon, "01JWORKLOAD-DEPLOY-WEB", &web_spec).await;
+    assert_eq!(replayed["id"], web.as_str(), "{replayed}");
+    cases.executed("deploy replayed");
+    let (status, listed) = daemon
+        .call("GET", "/v1/workloads", "req_workload_list", None)
+        .await;
+    assert_eq!(status, 200, "{listed}");
+    let named_web = listed["result"]["items"]
+        .as_array()
+        .expect("the listed workloads")
+        .iter()
+        .filter(|workload| workload["name"] == "web")
+        .count();
+    assert_eq!(named_web, 1, "{listed}");
+    cases.executed("deploy replayed lists one");
+
+    // Confinement, read on the host while `say` runs.
+    let cgroup = run_cgroup(root, &running);
+    for (file, expected, case) in [
+        ("pids.max", "16", "cgroup pids"),
+        ("memory.max", "67108864", "cgroup memory"),
+        ("memory.swap.max", "0", "cgroup swap"),
+        ("cpu.max", "50000 100000", "cgroup cpu"),
+    ] {
+        assert_eq!(control(&cgroup, file), expected, "{}", cgroup.display());
+        cases.executed(case);
+    }
+
+    // Logs.
+    let lines = await_log(daemon, &web, |lines| {
+        logged(lines, "stdout", "hello out", None) && logged(lines, "stderr", "hello err", None)
+    })
+    .await;
+    assert!(logged(&lines, "stdout", "hello out", Some(1)), "{lines:#?}");
+    cases.executed("logs stdout");
+    assert!(logged(&lines, "stderr", "hello err", Some(1)), "{lines:#?}");
+    cases.executed("logs stderr");
+
+    // A second deploy of the name, under a new operation.
+    let taken = workload_mutation(
+        daemon,
+        "POST",
+        "/v1/workloads",
+        "01JWORKLOAD-DEPLOY-WEB-AGAIN",
+        &web_spec,
+    )
+    .await;
+    expect_error(&taken, 409, "workload.name-taken");
+    cases.executed("name taken");
+
+    // A delete of a running workload.
+    let refused = workload_mutation(
+        daemon,
+        "DELETE",
+        &format!("/v1/workloads/{web}"),
+        "01JWORKLOAD-DELETE-RUNNING",
+        &json!({}),
+    )
+    .await;
+    expect_error(&refused, 409, "workload.not-stopped");
+    cases.executed("delete while running");
+    let (status, still) = read_workload(daemon, &web).await;
+    assert_eq!(status, 200, "{still}");
+    assert_eq!(still["result"]["observed"]["state"], "running", "{still}");
+    cases.executed("delete refused leaves it running");
+
+    // The confinement a run of `/bin/probe` reports, and ends under `never`.
+    let port = LOCAL_ENDPOINT_PORT.to_string();
+    let probes = [
+        ("egress", vec!["/bin/probe", "connect", "192.0.2.1", "80"]),
+        ("userns", vec!["/bin/probe", "userns"]),
+        ("env", vec!["/bin/probe", "env"]),
+        ("os-release", vec!["/bin/probe", "cat", "/etc/os-release"]),
+        ("absent", vec!["/bin/probe", "cat", "/absent"]),
+        (
+            "unrelayed",
+            vec!["/bin/probe", "connect", "127.0.0.1", port.as_str()],
+        ),
+    ];
+    let mut ids = BTreeMap::new();
+    for (name, argv) in &probes {
+        let record = deploy_workload(
+            daemon,
+            &format!("01JWORKLOAD-DEPLOY-{}", name.to_uppercase()),
+            &spec(name, argv),
+        )
+        .await;
+        ids.insert(*name, text(&record["id"]));
+    }
+    let mut agent_spec = spec(
+        "agent",
+        &["/bin/probe", "connect", "127.0.0.1", port.as_str()],
+    );
+    agent_spec["aperture"] = json!(LOCAL_ENDPOINT_NAME);
+    let agent = text(&deploy_workload(daemon, "01JWORKLOAD-DEPLOY-AGENT", &agent_spec).await["id"]);
+    let mut exited = BTreeMap::new();
+    for (name, id) in &ids {
+        exited.insert(
+            *name,
+            await_workload(daemon, id, "exited", WORKLOAD_DEADLINE).await,
+        );
+    }
+    let os_release_exited_at = Instant::now();
+    let probe_log = |name: &'static str| {
+        let id = ids[name].clone();
+        async move {
+            stdout_texts(&await_log(daemon, &id, |lines| !stdout_texts(lines).is_empty()).await)
+        }
+    };
+    assert_eq!(probe_log("egress").await, ["rc=-1 errno=ENETUNREACH"]);
+    cases.executed("no egress");
+    assert_eq!(probe_log("userns").await, ["rc=-1"]);
+    cases.executed("no nested user namespace");
+    let mut environment = probe_log("env").await;
+    environment.sort();
+    assert_eq!(environment, ["GREETING=hi", "PWD=/"]);
+    cases.executed("cleared environment");
+    let ended = &exited["os-release"];
+    assert_eq!(ended["last_exit"]["code"], 0, "{ended}");
+    assert_eq!(ended["last_exit"]["cause"], "exit", "{ended}");
+    cases.executed("never exits");
+    let events = workload_events(daemon, &ids["os-release"]).await;
+    assert!(
+        position(&events, "workload.exited").is_some(),
+        "{events:#?}"
+    );
+    cases.executed("exit event");
+    let ended = &exited["absent"];
+    assert_eq!(ended["last_exit"]["code"], 3, "{ended}");
+    assert_eq!(ended["last_exit"]["cause"], "exit", "{ended}");
+    cases.executed("never exits nonzero");
+
+    // Apertures: the first run of `agent` ends while nothing listens; its second run reaches the
+    // listener served at `<directory>/<workload id>`.
+    let first = await_workload(daemon, &agent, "exited", WORKLOAD_DEADLINE).await;
+    assert_eq!(first["applied"]["run"], 1, "{first}");
+    let listener = CountingSocket::serve(directory, &agent);
+    let started = workload_verb(daemon, &agent, "start", "01JWORKLOAD-START-AGENT").await;
+    assert_eq!(started["applied"]["run"], 2, "{started}");
+    let until = Instant::now() + WORKLOAD_DEADLINE;
+    while listener.accepted() == 0 {
+        assert!(
+            Instant::now() < until,
+            "the endpoint accepted no connection"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    await_workload(daemon, &agent, "exited", WORKLOAD_DEADLINE).await;
+    assert_eq!(listener.accepted(), 1);
+    cases.executed("aperture reaches its endpoint");
+    let lines = await_log(daemon, &agent, |lines| {
+        lines
+            .iter()
+            .any(|line| line["run"] == 2 && line["stream"] == "stdout")
+    })
+    .await;
+    assert!(
+        logged(&lines, "stdout", "rc=0 errno=0", Some(2)),
+        "{lines:#?}"
+    );
+    cases.executed("aperture connect succeeds");
+    let unrelayed = probe_log("unrelayed").await;
+    assert_eq!(unrelayed.len(), 1, "{unrelayed:?}");
+    assert!(unrelayed[0].starts_with("rc=-1 "), "{unrelayed:?}");
+    cases.executed("no aperture connects nowhere");
+    assert_eq!(listener.accepted(), 1);
+    cases.executed("no aperture reaches no endpoint");
+    drop(listener);
+
+    // An aperture the daemon does not declare answers what an exec start naming it answers.
+    let workspace =
+        create_empty_workspace(daemon, "01JWORKLOAD-WORKSPACE", "req_workload_ws").await;
+    let snapshot = text(&machine["result"]["snapshot"]);
+    let (exec_status, exec_refused) = daemon
+        .call(
+            "POST",
+            "/v1/execs",
+            "req_workload_exec_undeclared",
+            Some(&mutation(
+                "01JWORKLOAD-EXEC-UNDECLARED",
+                &ExecInput::new(&workspace, &snapshot, &["/bin/probe"], true)
+                    .aperture("undeclared")
+                    .build(),
+            )),
+        )
+        .await;
+    let mut undeclared = spec("undeclared", &["/bin/probe", "env"]);
+    undeclared["aperture"] = json!("undeclared");
+    let (status, refused) = workload_mutation(
+        daemon,
+        "POST",
+        "/v1/workloads",
+        "01JWORKLOAD-DEPLOY-UNDECLARED",
+        &undeclared,
+    )
+    .await;
+    assert_eq!(
+        (status, &refused["error"]["code"]),
+        (exec_status, &exec_refused["error"]["code"]),
+        "{refused} {exec_refused}"
+    );
+    assert_eq!(exec_refused["error"]["code"], "exec.aperture-undeclared");
+    cases.executed("undeclared aperture refused");
+    assert_eq!(
+        ledger_row(
+            daemon,
+            "01JWORKLOAD-DEPLOY-UNDECLARED",
+            "req_workload_undeclared_ledger"
+        )
+        .await["state"],
+        RECORDED_BY_THE_DAEMON
+    );
+    cases.executed("undeclared aperture recorded");
+
+    // Three seconds after it exited, the `never` workload is still exited and never restarted.
+    tokio::time::sleep(Duration::from_secs(3).saturating_sub(os_release_exited_at.elapsed())).await;
+    let (status, later) = read_workload(daemon, &ids["os-release"]).await;
+    assert_eq!(status, 200, "{later}");
+    assert_eq!(later["result"]["observed"]["state"], "exited", "{later}");
+    assert_eq!(later["result"]["restarts"], 0, "{later}");
+    cases.executed("never restarts nothing");
+
+    // Stop.
+    workload_verb(daemon, &web, "stop", "01JWORKLOAD-STOP-WEB").await;
+    let stopped = await_workload(daemon, &web, "stopped", WORKLOAD_DEADLINE).await;
+    cases.executed("stop");
+    assert_eq!(stopped["last_exit"]["cause"], "stop", "{stopped}");
+    cases.executed("stop cause");
+    assert!(!cgroup.exists(), "{}", cgroup.display());
+    cases.executed("stop leaves no cgroup");
+    let events = workload_events(daemon, &web).await;
+    let (stopping_at, stopped_at) = (
+        position(&events, "workload.stopping"),
+        position(&events, "workload.stopped"),
+    );
+    assert!(
+        stopping_at.is_some() && stopped_at.is_some() && stopping_at < stopped_at,
+        "{events:#?}"
+    );
+    cases.executed("stop events");
+    let again = workload_verb(daemon, &web, "stop", "01JWORKLOAD-STOP-WEB-AGAIN").await;
+    assert_eq!(standing(&again), standing(&stopped), "{again}");
+    assert_eq!(
+        transitions(&workload_events(daemon, &web).await),
+        transitions(&events)
+    );
+    cases.executed("stop when stopped");
+
+    // Start.
+    workload_verb(daemon, &web, "start", "01JWORKLOAD-START-WEB").await;
+    let restarted = await_workload(daemon, &web, "running", WORKLOAD_DEADLINE).await;
+    cases.executed("start after stop");
+    assert_eq!(restarted["restarts"], 1, "{restarted}");
+    cases.executed("start counts");
+    assert_eq!(restarted["applied"]["run"], 2, "{restarted}");
+    cases.executed("start new run");
+    let again = workload_verb(daemon, &web, "start", "01JWORKLOAD-START-WEB-AGAIN").await;
+    assert_eq!(standing(&again), standing(&restarted), "{again}");
+    cases.executed("start when running");
+    let lines = await_log(daemon, &web, |lines| {
+        logged(lines, "stdout", "hello out", Some(2))
+    })
+    .await;
+    let said: Vec<&Value> = lines
+        .iter()
+        .filter(|line| {
+            line["stream"] == "stdout"
+                && line["text"].as_str().map(str::trim_end) == Some("hello out")
+        })
+        .map(|line| &line["run"])
+        .collect();
+    assert_eq!(said, [&json!(1), &json!(2)], "{lines:#?}");
+    cases.executed("logs survive a run");
+
+    // Get and list.
+    let (status, listed) = daemon
+        .call("GET", "/v1/workloads", "req_workload_list_all", None)
+        .await;
+    assert_eq!(status, 200, "{listed}");
+    let listed: Vec<String> = listed["result"]["items"]
+        .as_array()
+        .expect("the listed workloads")
+        .iter()
+        .map(|workload| text(&workload["id"]))
+        .collect();
+    let mut deployed: Vec<String> = ids.values().cloned().collect();
+    deployed.extend([web.clone(), agent.clone()]);
+    for id in &deployed {
+        assert_eq!(
+            listed.iter().filter(|listed| *listed == id).count(),
+            1,
+            "{id}: {listed:?}"
+        );
+    }
+    cases.executed("list");
+    expect_error(
+        &read_workload(daemon, "wl_absent").await,
+        404,
+        "workload.not-found",
+    );
+    cases.executed("get absent");
+
+    // Delete a stopped workload.
+    let doomed = text(
+        &deploy_workload(
+            daemon,
+            "01JWORKLOAD-DEPLOY-DOOMED",
+            &spec("doomed", &["/bin/probe", "say", "bye"]),
+        )
+        .await["id"],
+    );
+    await_workload(daemon, &doomed, "running", WORKLOAD_DEADLINE).await;
+    workload_verb(daemon, &doomed, "stop", "01JWORKLOAD-STOP-DOOMED").await;
+    await_workload(daemon, &doomed, "stopped", WORKLOAD_DEADLINE).await;
+    let (status, removed) = workload_mutation(
+        daemon,
+        "DELETE",
+        &format!("/v1/workloads/{doomed}"),
+        "01JWORKLOAD-DELETE-DOOMED",
+        &json!({}),
+    )
+    .await;
+    assert_eq!(status, 200, "{removed}");
+    cases.executed("delete");
+    expect_error(
+        &read_workload(daemon, &doomed).await,
+        404,
+        "workload.not-found",
+    );
+    cases.executed("delete removes the record");
+    expect_error(
+        &workload_log(daemon, &doomed).await,
+        404,
+        "workload.not-found",
+    );
+    cases.executed("delete ends the ring");
+    let events = workload_events(daemon, &doomed).await;
+    assert!(
+        position(&events, "workload.deleted").is_some(),
+        "{events:#?}"
+    );
+    cases.executed("delete event");
+
+    // What the restart finds: one running workload and one stopped.
+    let again = text(
+        &deploy_workload(
+            daemon,
+            "01JWORKLOAD-DEPLOY-AGAIN",
+            &spec("again", &["/bin/probe", "say", "again"]),
+        )
+        .await["id"],
+    );
+    let running = await_workload(daemon, &again, "running", WORKLOAD_DEADLINE).await;
+    let leftover = run_cgroup(root, &running);
+    assert!(leftover.is_dir(), "{}", leftover.display());
+    let resting = text(
+        &deploy_workload(
+            daemon,
+            "01JWORKLOAD-DEPLOY-RESTING",
+            &spec("resting", &["/bin/probe", "say", "rest"]),
+        )
+        .await["id"],
+    );
+    await_workload(daemon, &resting, "running", WORKLOAD_DEADLINE).await;
+    workload_verb(daemon, &resting, "stop", "01JWORKLOAD-STOP-RESTING").await;
+    let rested = await_workload(daemon, &resting, "stopped", WORKLOAD_DEADLINE).await;
+    WorkloadRestart {
+        running: again.clone(),
+        leftover,
+        deployed_by: "01JWORKLOAD-DEPLOY-AGAIN".to_owned(),
+        stopped: resting,
+        stopped_restarts: rested["restarts"].clone(),
+        live: vec![web, again],
+    }
+}
+
+/// The delegated cases against the second daemon, on the state the first left when it was
+/// killed (decision 8).
+async fn check_workload_relaunch(
+    daemon: &Daemon,
+    root: &Path,
+    restart: &WorkloadRestart,
+    answered: Instant,
+    cases: &mut WorkloadCases,
+) {
+    let id = &restart.running;
+    let until = answered + WORKLOAD_RELAUNCH_DEADLINE;
+    let relaunched = loop {
+        let (status, read) = read_workload(daemon, id).await;
+        assert_eq!(status, 200, "{read}");
+        if read["result"]["observed"]["state"] == "running" {
+            break read["result"].clone();
+        }
+        assert!(Instant::now() < until, "{id} is not running again: {read}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    cases.executed("relaunched after a daemon restart");
+    assert!(!restart.leftover.exists(), "{}", restart.leftover.display());
+    cases.executed("relaunch removed the old cgroup");
+    assert_eq!(relaunched["applied"]["run"], 2, "{relaunched}");
+    cases.executed("relaunch new run");
+    let cgroup = run_cgroup(root, &relaunched);
+    assert_ne!(cgroup, restart.leftover);
+    cases.executed("relaunch new cgroup");
+    assert_eq!(relaunched["restarts"], 1, "{relaunched}");
+    cases.executed("relaunch counts");
+    assert_eq!(
+        relaunched["last_exit"]["cause"], "daemon-restart",
+        "{relaunched}"
+    );
+    cases.executed("relaunch cause");
+    let names = workload_cgroups(root, id);
+    assert_eq!(names.len(), 1, "{names:?}");
+    cases.executed("relaunch one cgroup");
+    assert!(!control(&root.join(&names[0]), "cgroup.procs").is_empty());
+    cases.executed("relaunch runs");
+    let events = workload_events(daemon, id).await;
+    let relaunch = events
+        .iter()
+        .rev()
+        .find(|event| event["transition"] == "workload.running")
+        .unwrap_or_else(|| panic!("no workload.running event: {events:#?}"));
+    assert_eq!(
+        relaunch["cause"],
+        json!({ "kind": "operation", "operation": restart.deployed_by }),
+        "{relaunch}"
+    );
+    cases.executed("relaunch event cause");
+    let (status, rested) = read_workload(daemon, &restart.stopped).await;
+    assert_eq!(status, 200, "{rested}");
+    assert_eq!(rested["result"]["observed"]["state"], "stopped", "{rested}");
+    cases.executed("restart leaves a stopped workload");
+    assert_eq!(
+        rested["result"]["restarts"], restart.stopped_restarts,
+        "{rested}"
+    );
+    cases.executed("restart counts no stopped workload");
+    assert!(workload_cgroups(root, &restart.stopped).is_empty());
+    cases.executed("restart leaves no cgroup of a stopped workload");
+}
+
+/// Workloads (ADR 0056, first slice) through the shipped daemon, started with `--image-store` and
+/// one `--local-endpoint`. Portable: [`check_workloads_unserved`]. Delegated:
+/// [`check_confined_workloads`] on an image whose program `cc` links statically, then
+/// [`check_workload_relaunch`] against a second daemon on the same state after the first was
+/// killed. Without `cc`, or where the open withheld the fact, each delegated case prints its
+/// `ABSENT` line and nothing is counted or reported passed (invariant 3). The function asserts
+/// its own elapsed time, because the delegated lane's `cargo test` kills nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn runtime_clean_room_supervises_workloads() {
+    const PART: &str = "workloads";
+    let began = Instant::now();
+    let delegated = DelegatedCgroup::acquire();
+    let temporary = clean_room("substrate-workloads-");
+    let stores = clean_room("substrate-workload-store-");
+    let store = stores.path().join("images");
+    std::fs::create_dir(&store).expect("the store directory");
+    std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o700))
+        .expect("an owner-private store");
+    let agent = clean_room("substrate-workload-agent-");
+    let directory = agent.path().join("agent");
+    std::fs::create_dir(&directory).expect("the endpoint's directory");
+    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))
+        .expect("a private directory");
+    let program = if delegated.is_some() {
+        match image_program(stores.path()) {
+            Ok(program) => Some(program),
+            Err(cause) => {
+                for name in WORKLOAD_DELEGATED_NAMES {
+                    println!("{name}: ABSENT ({cause})");
+                }
+                return;
+            }
+        }
+    } else {
+        None
+    };
+    let extra = vec![
+        "--image-store".to_owned(),
+        store.display().to_string(),
+        "--local-endpoint".to_owned(),
+        format!(
+            "{LOCAL_ENDPOINT_NAME}={LOCAL_ENDPOINT_PORT}:{}",
+            directory.display()
+        ),
+    ];
+    let root = delegated.as_ref().map(DelegatedCgroup::path);
+    let start =
+        || Daemon::start_with_arguments(temporary.path(), root, &[], &[], &[], false, &[], &extra);
+    let daemon = start().await;
+    let (status, machine) = daemon
+        .call("GET", "/v1/machine", "req_workload_machine", None)
+        .await;
+    assert_eq!(status, 200, "{machine}");
+    let (passed, daemon) = match (&program, root) {
+        (Some(program), Some(root)) => {
+            if machine["result"]["facts"]
+                .get("workload.supervised")
+                .is_none()
+            {
+                for name in WORKLOAD_DELEGATED_NAMES {
+                    println!("{name}: ABSENT (the open withheld workload.supervised)");
+                }
+                daemon.close().await;
+                return;
+            }
+            let mut cases = WorkloadCases(0);
+            let restart =
+                check_confined_workloads(&daemon, &machine, root, &directory, program, &mut cases)
+                    .await;
+            daemon.kill().await;
+            let daemon = start().await;
+            let answered = Instant::now();
+            check_workload_relaunch(&daemon, root, &restart, answered, &mut cases).await;
+            for (index, id) in restart.live.iter().enumerate() {
+                workload_verb(
+                    &daemon,
+                    id,
+                    "stop",
+                    &format!("01JWORKLOAD-STOP-LIVE-{index}"),
+                )
+                .await;
+                await_workload(&daemon, id, "stopped", WORKLOAD_DEADLINE).await;
+            }
+            (cases.0, daemon)
+        }
+        _ => (check_workloads_unserved(&daemon, &machine).await, daemon),
+    };
+    daemon.close().await;
+    WORKLOAD_CASES.assert_passed(PART, passed, delegated.is_some());
+    let elapsed = began.elapsed();
+    println!("runtime workloads elapsed {}", elapsed.as_millis());
+    assert!(
+        elapsed < WORKLOAD_FUNCTION_BOUND,
+        "the workload cases ran {elapsed:?}, over {WORKLOAD_FUNCTION_BOUND:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
 // The lane
 // ---------------------------------------------------------------------------------------------
 
 /// The predecessor printed its case count; the port asserts it, so a case cannot vanish quietly.
-const PORTABLE_CASES: usize = 161;
-const DELEGATED_CASES: usize = 252;
+const PORTABLE_CASES: usize = 174;
+const DELEGATED_CASES: usize = 316;
 
 /// The cases one test function of a lane executes.
 ///
@@ -10633,8 +11709,8 @@ struct LaneCases {
 
 /// [`runtime_clean_room_drives_the_shipped_daemon_over_its_unix_socket`].
 const JOURNEY_CASES: LaneCases = LaneCases {
-    portable: 138,
-    delegated: 185,
+    portable: 145,
+    delegated: 192,
 };
 /// [`runtime_clean_room_serves_waited_execs_past_the_retained_bound`]. An exec runs only confined,
 /// so the portable lane has neither exec-retention case.
@@ -10680,6 +11756,13 @@ const IMAGE_CASES: LaneCases = LaneCases {
     portable: 5,
     delegated: 15,
 };
+/// [`runtime_clean_room_supervises_workloads`]: the absent fact, the unserved deploy, its ledger row
+/// and three deploys of a shape this slice does not serve on the portable lane, and on the
+/// delegated lane the 57 cases of [`WORKLOAD_DELEGATED_NAMES`] (ADR 0056, first slice).
+const WORKLOAD_CASES: LaneCases = LaneCases {
+    portable: 6,
+    delegated: 57,
+};
 
 // The parts are the whole lane: this file does not compile when their counts and a lane's
 // inventory disagree.
@@ -10692,6 +11775,7 @@ const _: () = assert!(
         + EXEC_LIST_CASES.portable
         + LOCAL_ENDPOINT_CASES.portable
         + IMAGE_CASES.portable
+        + WORKLOAD_CASES.portable
         == PORTABLE_CASES,
     "the portable counts of the lane's test functions do not sum to PORTABLE_CASES"
 );
@@ -10704,6 +11788,7 @@ const _: () = assert!(
         + EXEC_LIST_CASES.delegated
         + LOCAL_ENDPOINT_CASES.delegated
         + IMAGE_CASES.delegated
+        + WORKLOAD_CASES.delegated
         == DELEGATED_CASES,
     "the delegated counts of the lane's test functions do not sum to DELEGATED_CASES"
 );

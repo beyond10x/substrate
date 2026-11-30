@@ -3590,7 +3590,6 @@ impl ProcessRuntime {
     // Nine, because nine separate things shape one argv and a struct of them would be a second
     // name for this function's parameter list.
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_lines)] // One argv, built in one place, in the order bwrap reads it.
     fn command(
         &self,
         input: &ExecStartInput,
@@ -3602,6 +3601,45 @@ impl ProcessRuntime {
         info_fd: Option<RawFd>,
         scratch: Option<&PreparedScratch>,
         workspace_access: &PreparedWorkspaceAccess,
+        read_only_files: &[crate::read_only_files::PinnedFile],
+        read_only_roots: &[crate::read_only_roots::PinnedRoot],
+        writable_roots: &[crate::writable_roots::PinnedWritableRoot],
+        gate: Option<&GateStart>,
+        image: Option<&crate::image::view::ImageView>,
+    ) -> Result<(Command, File), DriverError> {
+        self.command_with(
+            input,
+            sync_fd,
+            channel,
+            capsule,
+            slots,
+            resolution,
+            info_fd,
+            scratch,
+            Some(workspace_access),
+            read_only_files,
+            read_only_roots,
+            writable_roots,
+            gate,
+            image,
+        )
+    }
+
+    /// [`Self::command`], where a run without a workspace (a workload, ADR 0056 decision 6)
+    /// passes `None` and so binds nothing at `/workspace`.
+    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_lines)] // One argv, built in one place, in the order bwrap reads it.
+    fn command_with(
+        &self,
+        input: &ExecStartInput,
+        sync_fd: RawFd,
+        channel: ChildChannel,
+        capsule: Option<&PreparedCapsule>,
+        slots: &crate::secrets::SecretSlotSet,
+        resolution: Option<&crate::egress::GeneratedResolution>,
+        info_fd: Option<RawFd>,
+        scratch: Option<&PreparedScratch>,
+        workspace_access: Option<&PreparedWorkspaceAccess>,
         read_only_files: &[crate::read_only_files::PinnedFile],
         read_only_roots: &[crate::read_only_roots::PinnedRoot],
         writable_roots: &[crate::writable_roots::PinnedWritableRoot],
@@ -3727,7 +3765,9 @@ impl ProcessRuntime {
         }
         // By descriptor only, the read-write default included: the workspace is never bound by
         // path, so a link swapped in after admission cannot choose what is mounted.
-        command.args(workspace_access.bind_args());
+        if let Some(workspace_access) = workspace_access {
+            command.args(workspace_access.bind_args());
+        }
         // The helper's bytes, never its file: bubblewrap copies them from the sealed memory into
         // a read-only file of mode 0555 (design 35 D20). After every other mount, so no declared
         // mount can stand where the helper is started from; absent for a start without a list.
@@ -12006,3 +12046,6 @@ mod limit_tests {
 #[cfg(test)]
 #[path = "image_view_tests.rs"]
 mod image_view_tests;
+
+#[path = "workload/run.rs"]
+pub(crate) mod workload_run;

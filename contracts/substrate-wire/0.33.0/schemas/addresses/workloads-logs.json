@@ -1,0 +1,15 @@
+{
+  "$id": "urn:b10x:substrate-wire:0.33.0:address:workloads-logs",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "workload_id": {
+      "$ref": "../common.json#/$defs/workload-id"
+    }
+  },
+  "required": [
+    "workload_id"
+  ],
+  "title": "workloads-logs normalized route address",
+  "type": "object"
+}

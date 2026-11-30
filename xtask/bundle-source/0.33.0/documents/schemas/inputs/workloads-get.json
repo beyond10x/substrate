@@ -1,0 +1,17 @@
+{
+  "$id": "urn:b10x:substrate-wire:0.33.0:input:workloads-get",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Reads the subject's workload.",
+  "properties": {},
+  "required": [],
+  "title": "workloads-get operation input",
+  "type": "object",
+  "x-b10x-refusals": [
+    {
+      "class": "refused",
+      "code": "workload.not-found",
+      "status": 404
+    }
+  ]
+}

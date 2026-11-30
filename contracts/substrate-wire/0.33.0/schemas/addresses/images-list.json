@@ -1,0 +1,9 @@
+{
+  "$id": "urn:b10x:substrate-wire:0.33.0:address:images-list",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {},
+  "required": [],
+  "title": "images-list normalized route address",
+  "type": "object"
+}

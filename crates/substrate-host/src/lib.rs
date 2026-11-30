@@ -80,6 +80,8 @@ mod submodules;
 mod unsupported;
 #[cfg(target_os = "linux")]
 mod workdir;
+pub mod workload;
+pub use workload::{WorkloadObservation, WorkloadRun, WorkloadRunEnd};
 #[cfg(target_os = "linux")]
 mod writable_roots;
 
@@ -1199,6 +1201,69 @@ pub trait Driver: Send + Sync {
     async fn retry_unproven_exec_trees(&self) -> Result<(), DriverError> {
         Ok(())
     }
+
+    /// The CPU rate, in millicores, a workload may name (ADR 0056 decision 6): the host's
+    /// exec ceiling. `None` is a driver that runs no workload.
+    fn workload_cpu_ceiling_millicores(&self) -> Option<u64> {
+        None
+    }
+
+    /// Starts one run of a workload now and answers what it applied. `workload.cgroup-present`
+    /// while a cgroup of the workload exists; nothing is spawned then.
+    async fn workload_start(
+        &self,
+        _run: &workload::WorkloadRun,
+    ) -> Result<substrate_wire::WorkloadApplied, DriverError> {
+        Err(workload_unserved())
+    }
+
+    /// Relaunches a workload after a daemon restart (decision 8): its cgroups are removed with
+    /// the back-off of decision 5 until that succeeds, and only then is the run spawned. Answers
+    /// at once; [`Driver::workload_observe`] tells what happened.
+    fn workload_relaunch(&self, _run: workload::WorkloadRun) {}
+
+    /// Stops the workload's run, if one runs: `SIGTERM`, `WORKLOAD_STOP_GRACE_MS`,
+    /// `cgroup.kill`, emptiness observed, the cgroup removed. Answers how the run ended.
+    async fn workload_stop(
+        &self,
+        _id: &str,
+    ) -> Result<Option<workload::WorkloadRunEnd>, DriverError> {
+        Err(workload_unserved())
+    }
+
+    /// One removal attempt of every cgroup of the workload.
+    async fn workload_clear(&self, _id: &str) -> Result<(), DriverError> {
+        Err(workload_unserved())
+    }
+
+    /// What the driver knows of the workload's run.
+    fn workload_observe(&self, _id: &str) -> workload::WorkloadObservation {
+        workload::WorkloadObservation::Absent
+    }
+
+    /// Whether a cgroup of the workload exists; a driver that cannot tell answers `true`.
+    fn workload_cgroup_exists(&self, _id: &str) -> bool {
+        false
+    }
+
+    /// The newest lines of the workload's ring within `max_bytes`, and the bytes left out.
+    fn workload_logs(
+        &self,
+        _id: &str,
+        _max_bytes: u64,
+    ) -> (Vec<substrate_wire::WorkloadLogLine>, u64) {
+        (Vec::new(), 0)
+    }
+
+    /// Ends the workload's ring once its record is deleted.
+    fn workload_forget(&self, _id: &str) {}
+}
+
+/// `workload.unserved`: the driver did not publish `workload.supervised`.
+fn workload_unserved() -> DriverError {
+    let refusal = substrate_wire::workload_refusal(substrate_wire::WORKLOAD_UNSERVED)
+        .unwrap_or(substrate_wire::WORKLOAD_REFUSALS[0]);
+    DriverError::unserved(refusal.code, refusal.message, "workload")
 }
 
 #[cfg(target_os = "linux")]
@@ -1206,7 +1271,9 @@ pub struct HostDriver {
     config: HostConfig,
     filesystem: Arc<fs::GuardedFilesystem>,
     capability: CapabilitySnapshot,
-    processes: process::ProcessRuntime,
+    processes: Arc<process::ProcessRuntime>,
+    /// The runs of every workload, only where `workload.supervised` is published (ADR 0056).
+    workloads: Option<Arc<workload::WorkloadSupervisor>>,
     blocking_slots: Arc<Semaphore>,
     workspace_destroy_namespace: (libc::dev_t, libc::ino_t),
     quotas: Option<Arc<quota::ProjectQuotas>>,
@@ -1442,13 +1509,21 @@ impl HostDriver {
             exec_lists.subpaths,
         )?
         .proving_exec_denied_paths(exec_lists.denied_paths);
-        let processes = processes.serving_images(images.clone());
+        let processes = Arc::new(processes.serving_images(images.clone()));
+        let workloads = capability.facts.workload_supervised.map(|_| {
+            Arc::new(workload::WorkloadSupervisor::new(Arc::new(
+                process::workload_run::HostRuns {
+                    runtime: Arc::clone(&processes),
+                },
+            )))
+        });
         let workspace_destroy_namespace = filesystem.root_identity()?;
         Ok(Arc::new(Self {
             config,
             filesystem,
             capability,
             processes,
+            workloads,
             blocking_slots: Arc::new(Semaphore::new(16)),
             workspace_destroy_namespace,
             quotas,
@@ -2433,6 +2508,75 @@ impl Driver for HostDriver {
     async fn retry_unproven_exec_trees(&self) -> Result<(), DriverError> {
         self.processes.retry_unproven().await;
         Ok(())
+    }
+
+    fn workload_cpu_ceiling_millicores(&self) -> Option<u64> {
+        self.workloads
+            .as_ref()
+            .map(|_| u64::from(self.config.exec_cpu_cores).saturating_mul(1_000))
+    }
+
+    async fn workload_start(
+        &self,
+        run: &workload::WorkloadRun,
+    ) -> Result<substrate_wire::WorkloadApplied, DriverError> {
+        match &self.workloads {
+            Some(workloads) => workloads.start(run).await,
+            None => Err(workload_unserved()),
+        }
+    }
+
+    fn workload_relaunch(&self, run: workload::WorkloadRun) {
+        if let Some(workloads) = &self.workloads {
+            workloads.relaunch(run);
+        }
+    }
+
+    async fn workload_stop(
+        &self,
+        id: &str,
+    ) -> Result<Option<workload::WorkloadRunEnd>, DriverError> {
+        match &self.workloads {
+            Some(workloads) => workloads.stop(id).await,
+            None => Err(workload_unserved()),
+        }
+    }
+
+    async fn workload_clear(&self, id: &str) -> Result<(), DriverError> {
+        match &self.workloads {
+            Some(workloads) => workloads.clear(id).await,
+            None => Err(workload_unserved()),
+        }
+    }
+
+    fn workload_observe(&self, id: &str) -> workload::WorkloadObservation {
+        self.workloads
+            .as_ref()
+            .map_or(workload::WorkloadObservation::Absent, |workloads| {
+                workloads.observe(id)
+            })
+    }
+
+    fn workload_cgroup_exists(&self, id: &str) -> bool {
+        self.workloads
+            .as_ref()
+            .is_some_and(|workloads| workloads.cgroup_exists(id))
+    }
+
+    fn workload_logs(
+        &self,
+        id: &str,
+        max_bytes: u64,
+    ) -> (Vec<substrate_wire::WorkloadLogLine>, u64) {
+        self.workloads
+            .as_ref()
+            .map_or((Vec::new(), 0), |workloads| workloads.logs(id, max_bytes))
+    }
+
+    fn workload_forget(&self, id: &str) {
+        if let Some(workloads) = &self.workloads {
+            workloads.forget(id);
+        }
     }
 }
 

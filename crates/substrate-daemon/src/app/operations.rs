@@ -493,7 +493,7 @@ pub(super) fn validate_exec_input(
         &facts,
         &app.local_endpoints,
         &input.sandbox,
-        mutation,
+        &mutation.op,
         request_id,
     )?;
     check_secret_slots(&facts, mutation, request_id)?;
@@ -798,11 +798,13 @@ fn capsule_unserved() -> substrate_wire::UnservedRefusal {
 /// `exec.local-endpoint-key-without-endpoint`. A published element is a local endpoint when its
 /// destination is `local:<port>`.
 #[allow(clippy::too_many_lines)] // One admission sequence, in the driver's order.
-fn check_egress_aperture(
+/// Shared with a workload deploy (ADR 0056 decision 10 step 7), which answers the code an exec
+/// start naming the same aperture answers.
+pub(super) fn check_egress_aperture(
     facts: &substrate_wire::CapabilityFacts,
     local_endpoints: &[String],
     sandbox: &substrate_wire::ConfinementRequest,
-    mutation: &BoundMutation<ExecStartInput>,
+    operation: &str,
     request_id: &str,
 ) -> Result<(), Response> {
     let local_refusal = |code: &str, address: &str| {
@@ -811,7 +813,7 @@ fn check_egress_aperture(
         failure(
             StatusCode::from_u16(refusal.status).unwrap_or(StatusCode::UNPROCESSABLE_ENTITY),
             request_id,
-            Some(&mutation.op),
+            Some(operation),
             refusal.class,
             refusal.code,
             refusal.message,
@@ -872,7 +874,7 @@ fn check_egress_aperture(
         return Err(failure(
             StatusCode::UNPROCESSABLE_ENTITY,
             request_id,
-            Some(&mutation.op),
+            Some(operation),
             ErrorClass::Refused,
             code,
             message,
@@ -915,7 +917,7 @@ fn check_egress_aperture(
         return Err(failure(
             StatusCode::NOT_IMPLEMENTED,
             request_id,
-            Some(&mutation.op),
+            Some(operation),
             ErrorClass::Unserved,
             "exec.egress-apertures-unserved",
             "Egress apertures are not served by this host.",
@@ -930,7 +932,7 @@ fn check_egress_aperture(
         return Err(failure(
             StatusCode::NOT_IMPLEMENTED,
             request_id,
-            Some(&mutation.op),
+            Some(operation),
             ErrorClass::Unserved,
             "exec.aperture-undeclared",
             // The name, never a destination: an operator debugging a harness needs to know which

@@ -1010,10 +1010,20 @@ pub(super) async fn image_delete(
     }
     // Only the subject's own runs refuse its delete: another subject's run on the same tree
     // neither refuses it nor shows in its answer.
+    // ADR 0056: a workload of the subject holds its image until the workload is deleted, through
+    // every run and between them.
+    let workload_holds = match app
+        .store_io(|| app.store.workload_image_holds(&scope, &digest))
+        .await
+    {
+        Ok(holds) => holds,
+        Err(error) => return store_failure(&request_id, Some(&op), &error),
+    };
     if existing.image.state == ImageState::Available
-        && app
-            .image_trees
-            .subject_holds(app.driver.as_ref(), &scope.subject, &digest)
+        && (workload_holds > 0
+            || app
+                .image_trees
+                .subject_holds(app.driver.as_ref(), &scope.subject, &digest))
     {
         let error = row_error(substrate_wire::IMAGE_IN_USE, "image");
         return finish_driver_error(&app, &scope, &request_id, &op, None, &error).await;

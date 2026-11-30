@@ -181,6 +181,9 @@ pub(crate) fn probe_host(
     let image_oci = images.is_some() && crate::image::oci_mechanism_is_provable(&config.bubblewrap);
     let facts = CapabilityFacts {
         image_oci: image_oci.then_some(true),
+        // ADR 0056 decision 1: a workload rides the exec floor and the image view, and is
+        // published exactly where both were proved, never from configuration.
+        workload_supervised: crate::workload::supervised_fact(exec, images.is_some()),
         image_archive: images.as_ref().map(|store| {
             let limits = store.limits();
             substrate_wire::ImageArchiveFacts {

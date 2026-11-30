@@ -59,6 +59,7 @@ mod run_bounds;
 mod session_exec_fields;
 mod stream_bounds;
 mod workdir_apertures;
+mod workloads;
 mod writable_roots;
 
 const DRAFT_2020_12: &str = "https://json-schema.org/draft/2020-12/schema";
@@ -906,6 +907,10 @@ fn check_classification(version: &str, released: &Tree, failures: &mut Vec<Strin
 /// this catches; the entries are the acceptance list of the story that cut the bundle.
 fn check_additions(version: &str, released: &Tree, failures: &mut Vec<String>) {
     check_standing_additions(version, released, failures);
+    if workloads::binds(version) {
+        workloads::check_introduction(released, failures);
+        return;
+    }
     if oci_images::binds(version) {
         oci_images::check_introduction(released, failures);
         return;
@@ -1006,6 +1011,10 @@ fn check_standing_additions(version: &str, released: &Tree, failures: &mut Vec<S
     // ADR 0059 binds every bundle from `0.32.0` on.
     if oci_images::applies_to(version) {
         oci_images::check(released, failures);
+    }
+    // ADR 0056 binds every bundle from `0.33.0` on.
+    if workloads::applies_to(version) {
+        workloads::check(released, failures);
     }
 }
 
@@ -6002,7 +6011,7 @@ mod tests {
                 .unwrap_or_else(|error| panic!("{}: {error}", bundle.display()));
             checked += 1;
         }
-        assert_eq!(checked, 32, "every released bundle must be checked");
+        assert_eq!(checked, 33, "every released bundle must be checked");
     }
 
     /// Class, the other half: if a parameter's name is not a discriminator, then renaming one is

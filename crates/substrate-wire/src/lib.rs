@@ -15,9 +15,9 @@ pub const API_VERSION: &str = "v1";
 ///
 /// This is the SHA-256 of the inner immutable `bundle.json`, not the outer OCI manifest digest.
 /// Moving either member is an explicit coordinated promotion (Atlas ADR 0019).
-pub const ADVERTISED_CONTRACT_BUNDLE: &str = "substrate-wire/0.32.0";
+pub const ADVERTISED_CONTRACT_BUNDLE: &str = "substrate-wire/0.33.0";
 pub const ADVERTISED_CONTRACT_BUNDLE_SHA256: &str =
-    "4b5de1da76d32245ce5ecca284745e570160d1a91d4ef89394456ff0002e6988";
+    "47ee3d642620e5b43630f38dbf7f5f30990872250cf4dedbdfced422901a5ac7";
 pub const MAX_FILE_BYTES: u64 = 1_048_576;
 /// Most characters of `old_text` and `new_text` in a v2 file edit and of `text` in a line-patch
 /// edit: the `maxLength` their input schemas publish, which JSON Schema counts in characters, not
@@ -2724,6 +2724,14 @@ impl Event {
                     && serde_json::from_value::<ImageAbsence>(self.observation.clone())
                         .is_ok_and(|absence| absence.digest == self.resource)
             }
+            // ADR 0056 decision 9: the workload variants of the first slice, each carrying the
+            // workload's transition and naming it as its resource.
+            transition if WORKLOAD_EVENT_TRANSITIONS.contains(&transition) => {
+                self.resource_kind == "workload"
+                    && operation_cause
+                    && serde_json::from_value::<WorkloadTransition>(self.observation.clone())
+                        .is_ok_and(|observation| observation.workload == self.resource)
+            }
             // ADR 0036 S12: the seven host-process lifecycle variants.
             transition if PROCESS_EVENT_TRANSITIONS.contains(&transition) => {
                 self.resource_kind == "process"
@@ -2875,6 +2883,18 @@ pub use image_types::{
     ImageCreateInput, ImageKind, ImageList, ImageRef, ImageRefusal, ImageState, OCI_IMAGE_REFUSALS,
     image_blob_digest_mismatch_message, image_blob_size_mismatch_message,
     image_digest_mismatch_message, image_refusal, valid_image_digest,
+};
+
+// The workload family of ADR 0056, written by hand: no ESS projection declares it.
+mod workload_types;
+pub use workload_types::{
+    MAX_WORKLOAD_ARGV_ITEM_BYTES, MAX_WORKLOAD_ARGV_ITEMS, MAX_WORKLOAD_CWD_BYTES,
+    MAX_WORKLOAD_ENV_ITEMS, MAX_WORKLOAD_ENV_VALUE_BYTES, MAX_WORKLOAD_NAME_BYTES,
+    WORKLOAD_EVENT_TRANSITIONS, WORKLOAD_REFUSALS, Workload, WorkloadAbsence, WorkloadApplied,
+    WorkloadDeployInput, WorkloadDesired, WorkloadExitCause, WorkloadLastExit, WorkloadLimits,
+    WorkloadList, WorkloadLogLine, WorkloadLogStream, WorkloadLogs, WorkloadObserved,
+    WorkloadRefusal, WorkloadRestart, WorkloadState, WorkloadTransition, valid_workload_id,
+    validate_workload_deploy, workload_backoff_ms, workload_env_name_is_valid, workload_refusal,
 };
 
 // The root-name set and the workspace origin are generated from spec/workspaces, not transcribed
@@ -3120,6 +3140,45 @@ pub const PROCESS_RETAIN_ENDED_MS: u64 = 7 * 24 * 60 * 60 * 1_000;
 pub const PROCESS_RETAIN_ENDED_COUNT: u64 = 256;
 /// The grace between `SIGTERM` to every cgroup member and `cgroup.kill` on every stop (S3).
 pub const PROCESS_STOP_GRACE_MS: u64 = 10_000;
+
+// The workload family of ADR 0056, first slice (bundle `0.33.0`).
+
+/// The capability fact of ADR 0056 decision 1: the exec confinement facts were proved and a
+/// throwaway image-view run succeeded.
+pub const WORKLOAD_SUPERVISED_FACT: &str = "workload.supervised";
+/// What every workload id begins with; ASCII letters and digits follow (ADR 0056 decision 9).
+pub const WORKLOAD_ID_PREFIX: &str = "wl_";
+/// The most characters of a workload id.
+pub const MAX_WORKLOAD_ID_CHARS: usize = 32;
+/// The grace between `SIGTERM` to the run's cgroup and `cgroup.kill` on a stop: the host process
+/// grace, [`PROCESS_STOP_GRACE_MS`].
+pub const WORKLOAD_STOP_GRACE_MS: u64 = PROCESS_STOP_GRACE_MS;
+/// The first back-off of ADR 0056 decision 5 (W4).
+pub const WORKLOAD_BACKOFF_BASE_MS: u64 = 1_000;
+/// The longest back-off of ADR 0056 decision 5 (W4).
+pub const WORKLOAD_BACKOFF_MAX_MS: u64 = 60_000;
+/// The bytes of one workload's log ring, every run's stdout and stderr (ADR 0056 decision 9).
+pub const MAX_WORKLOAD_LOG_BYTES: u64 = 8 * 1024 * 1024;
+/// The longest line the ring keeps whole; a longer one is kept cut, `truncated`.
+pub const MAX_WORKLOAD_LOG_LINE_BYTES: usize = 16 * 1024;
+/// The most text one `GET /v1/workloads/{id}/logs` answers.
+pub const MAX_WORKLOAD_LOG_READ_BYTES: u64 = 1024 * 1024;
+/// The most workloads one subject holds (ADR 0056 decision 10 step 3).
+pub const MAX_WORKLOADS_PER_SUBJECT: u64 = 32;
+/// The most workloads one deployment holds (ADR 0056 decision 10 step 3).
+pub const MAX_WORKLOADS_PER_DEPLOYMENT: u64 = 128;
+/// The fact `workload.supervised` is absent: no workload is deployed (decision 10 step 2).
+pub const WORKLOAD_UNSERVED: &str = "workload.unserved";
+/// The subject or the deployment holds the most workloads (decision 10 step 3).
+pub const WORKLOAD_LIMIT: &str = "workload.limit";
+/// `cpu_millicores` above the operator's exec CPU ceiling (decision 10 step 4).
+pub const WORKLOAD_CPU_OVER_CEILING: &str = "workload.cpu-over-ceiling";
+/// A workload of the subject has the name (decision 10 step 5).
+pub const WORKLOAD_NAME_TAKEN: &str = "workload.name-taken";
+/// No workload of the id is a record of the subject.
+pub const WORKLOAD_NOT_FOUND: &str = "workload.not-found";
+/// A delete of a workload that is not at rest, or whose cgroup exists.
+pub const WORKLOAD_NOT_STOPPED: &str = "workload.not-stopped";
 /// The longest `text` of one line item of the per-process stream (S12). A longer line is
 /// delivered cut at this bound, at a character boundary, with `truncated: true` and its full
 /// length, and never split into two items. Its own constant, at the S7 line bound's value.
@@ -4981,6 +5040,18 @@ pub struct CapabilityFacts {
     /// `image.oci-unserved` (invariant 3).
     #[serde(rename = "image.oci", default, skip_serializing_if = "Option::is_none")]
     pub image_oci: Option<bool>,
+    /// Whether this daemon deploys a workload ([`WORKLOAD_SUPERVISED_FACT`], ADR 0056 decision 1,
+    /// bundle `0.33.0`).
+    ///
+    /// Published **only** after the exec confinement facts were proved and a throwaway image-view
+    /// run succeeded, never after reading configuration; absent on the portable lane and on the
+    /// namespace driver, which refuses every deploy `workload.unserved` (invariant 3).
+    #[serde(
+        rename = "workload.supervised",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub workload_supervised: Option<bool>,
 }
 
 /// The value `operation.result-max-json-bytes` reads with from a machine that does not state it.
@@ -5058,6 +5129,7 @@ impl Default for CapabilityFacts {
             process_host: None,
             image_archive: None,
             image_oci: None,
+            workload_supervised: None,
         }
     }
 }
@@ -7359,8 +7431,8 @@ mod tests {
         let version = ADVERTISED_CONTRACT_BUNDLE
             .strip_prefix("substrate-wire/")
             .expect("advertised contract prefix");
-        assert_eq!(version, "0.32.0", "the reviewed promotion target moved");
-        let bytes = include_bytes!("../../../contracts/substrate-wire/0.32.0/bundle.json");
+        assert_eq!(version, "0.33.0", "the reviewed promotion target moved");
+        let bytes = include_bytes!("../../../contracts/substrate-wire/0.33.0/bundle.json");
         assert_eq!(
             hex::encode(Sha256::digest(bytes)),
             ADVERTISED_CONTRACT_BUNDLE_SHA256
@@ -7954,6 +8026,9 @@ mod workdir_aperture_tests;
 
 #[cfg(test)]
 mod host_process_tests;
+
+#[cfg(test)]
+mod workload_tests;
 
 #[cfg(test)]
 mod process_event_tests;

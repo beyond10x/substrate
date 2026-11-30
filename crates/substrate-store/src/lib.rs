@@ -22,6 +22,7 @@ mod result_bound;
 mod schema;
 mod sessions;
 mod snapshots;
+mod workloads;
 mod workspaces;
 
 #[cfg(test)]
@@ -60,6 +61,7 @@ pub use sessions::{
     SessionRetireReservation,
 };
 pub use snapshots::SnapshotReadError;
+pub use workloads::{WorkloadEvent, WorkloadRow};
 pub use workspaces::{
     PendingWorkspaceDestroy, Tombstone, WorkspaceAdmission, WorkspaceAdoptReservation,
     WorkspaceDestroyReservation, WorkspaceObservationWrite, WorkspaceRootHolder, adopt_not_found,
@@ -68,8 +70,9 @@ pub use workspaces::{
 /// The schema version this binary opens: stamped into the database's `user_version` once every
 /// migration has run, and compared by the daemon's readiness check (ADR 0045).
 ///
-/// 2 adds the `backend_objects` table (design 34 § 4); 3 adds the `images` table (ADR 0055).
-pub const SCHEMA_VERSION: i64 = 3;
+/// 2 adds the `backend_objects` table (design 34 § 4); 3 adds the `images` table (ADR 0055); 4
+/// adds the `workloads` and `image_holds` tables (ADR 0056).
+pub const SCHEMA_VERSION: i64 = 4;
 
 pub const DEFAULT_OPERATION_SUBJECT_MAX_ROWS: u64 = OPERATION_LEDGER_SUBJECT_MAX_ROWS;
 

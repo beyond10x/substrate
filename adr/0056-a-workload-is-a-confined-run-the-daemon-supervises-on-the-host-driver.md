@@ -86,6 +86,11 @@ A workload also needs a root of its own: it runs from an image
      ([ADR 0057](0057-an-inbound-endpoint-is-a-daemon-relay-into-a-no-egress-run.md)), `secret_slots`
      and `secret_values`. A workload names apertures by the existing `aperture` and `apertures`
      lists.
+   - Amended 2026-11-30, a delivery order with the decisions unchanged: the first slice is cut as
+     two successor bundles. The first (0.33.0) holds `restart` with `never` alone and serves no
+     `lease_ttl`, restart route, lease renewal, `backoff` state or events `workload.backoff` and
+     `workload.lease-expired`; it keeps the `failed` state and the back-off decision 8 needs. The
+     next widens `restart` to `on-failure` and `always` and adds the rest.
 
 3. **Operations served** (W2).
 
