@@ -1,0 +1,13 @@
+{
+  "at": "2026-11-30T20:27:36Z",
+  "actor": "human:operator",
+  "artifact": "story:oci-image-received-as-blobs-by-digest",
+  "kind": "story",
+  "revision": 9,
+  "change": {
+    "change": "evidence",
+    "kind": "test_result",
+    "source": "CI on substrate#321, merged a6f43a86; main Gate run 46498896987 success (with macOS, Release, Namespace and Chart lanes)",
+    "reference": "https://github.com/beyond10x/substrate/actions/runs/46498896987"
+  }
+}
