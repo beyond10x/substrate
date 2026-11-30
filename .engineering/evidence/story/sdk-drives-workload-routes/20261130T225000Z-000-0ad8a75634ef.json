@@ -1,0 +1,12 @@
+{
+  "at": "2026-11-30T22:50:00Z",
+  "actor": "human:operator",
+  "artifact": "story:sdk-drives-workload-routes",
+  "kind": "story",
+  "revision": 8,
+  "change": {
+    "change": "evidence",
+    "kind": "approval",
+    "source": "acceptance critics, three rounds (with the OCI set, after the split, against slice A on main): every finding applied as written (runner lines for the delegated halves, start/list/get, replay per mutation, a table test of the 11 served refusal codes, the elapsed line, citations, gate item as regression guard)"
+  }
+}
