@@ -16,8 +16,9 @@ use substrate_store::Scope;
 use substrate_wire::{
     CapabilitySnapshot, CgroupLimitFacts, IMAGE_ARCHIVE_LIMIT, IMAGE_ARCHIVE_UNSERVED,
     IMAGE_CHUNK_OUT_OF_ORDER, IMAGE_DIGEST_INVALID, IMAGE_DIGEST_MISMATCH, IMAGE_ENV_PWD_UNSERVED,
-    IMAGE_EXEC_LISTS_UNSERVED, IMAGE_IN_USE, IMAGE_LIMIT, IMAGE_NOT_FOUND, IMAGE_SIZE_MISMATCH,
-    MAX_RECEIVING_IMAGES_PER_SUBJECT, NamespaceFacts, OperationState, image_refusal,
+    IMAGE_EXEC_LISTS_UNSERVED, IMAGE_IN_USE, IMAGE_LAYERS_EXCEEDED, IMAGE_LIMIT, IMAGE_NOT_FOUND,
+    IMAGE_OCI_UNSERVED, IMAGE_SIZE_MISMATCH, MAX_RECEIVING_IMAGES_PER_SUBJECT, NamespaceFacts,
+    OperationState, image_refusal,
 };
 use tower::ServiceExt as _;
 
@@ -471,4 +472,257 @@ async fn a_start_naming_an_image_is_refused_in_the_drivers_order_before_dispatch
         assert_eq!(recorded(app, SUBJECT, &operation), OperationState::Refused);
     }
     assert!(memory.dispatched.lock().is_empty());
+}
+
+// OCI images (ADR 0059 decisions 3 and 9, bundle `0.32.0`).
+
+/// A snapshot that states the `image.oci` fact beside `image.archive`.
+fn oci_served(snapshot: &mut CapabilitySnapshot) {
+    snapshot.facts.image_oci = Some(true);
+}
+
+/// An OCI image of one layer: its manifest, its config and its layer, each named by its digest.
+struct Oci {
+    manifest: Vec<u8>,
+    config: Vec<u8>,
+    layer: Vec<u8>,
+}
+
+impl Oci {
+    fn new() -> Self {
+        let config = br#"{"os":"linux","config":{}}"#.to_vec();
+        let layer = b"the bytes of one layer".to_vec();
+        let manifest = serde_json::to_vec(&json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "config": {"digest": digest_of(&config), "size": config.len()},
+            "layers": [{
+                "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+                "digest": digest_of(&layer),
+                "size": layer.len(),
+            }],
+        }))
+        .expect("manifest");
+        Self {
+            manifest,
+            config,
+            layer,
+        }
+    }
+
+    fn digest(&self) -> String {
+        digest_of(&self.manifest)
+    }
+
+    fn size(&self) -> u64 {
+        (self.manifest.len() + self.config.len() + self.layer.len()) as u64
+    }
+}
+
+async fn create_oci(
+    app: &Arc<App>,
+    operation: &str,
+    digest: &str,
+    size: u64,
+) -> (StatusCode, Value) {
+    mutate(
+        app,
+        SUBJECT,
+        "POST",
+        "/v1/images",
+        operation,
+        json!({"digest": digest, "size_bytes": size, "kind": "oci"}),
+    )
+    .await
+}
+
+async fn blob_chunk(
+    app: &Arc<App>,
+    digest: &str,
+    blob: Option<&str>,
+    offset: u64,
+    bytes: &[u8],
+) -> (StatusCode, Value) {
+    let mut input = json!({
+        "offset": offset,
+        "content": base64::engine::general_purpose::STANDARD.encode(bytes)
+    });
+    if let Some(blob) = blob {
+        input["blob"] = json!(blob);
+    }
+    mutate(
+        app,
+        SUBJECT,
+        "POST",
+        &format!("/v1/images/{digest}/chunks"),
+        &operation_id(),
+        input,
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn without_the_oci_fact_an_oci_create_is_unserved_and_recorded_as_refused() {
+    // The store is proved and the OCI image is not.
+    let (_directory, app, memory) = image_app(DEPLOYMENT, |_| {});
+    let image = Oci::new();
+    let operation = operation_id();
+    let answer = create_oci(&app, &operation, &image.digest(), image.size()).await;
+    assert_refusal(&answer, IMAGE_OCI_UNSERVED, "kind", "no image.oci fact");
+    assert_eq!(recorded(&app, SUBJECT, &operation), OperationState::Refused);
+    assert!(memory.uploads.lock().is_empty(), "no upload was begun");
+    let read = call(
+        &app,
+        SUBJECT,
+        "GET",
+        &format!("/v1/images/{}", image.digest()),
+        None,
+    )
+    .await;
+    assert_refusal(&read, IMAGE_NOT_FOUND, "digest", "no record");
+    // Without the store the create is refused as an archive's is, before the kind.
+    let (_none, unserved) = snapshot_app(DEPLOYMENT, |_| {});
+    let operation = operation_id();
+    let answer = create_oci(&unserved, &operation, &image.digest(), image.size()).await;
+    assert_refusal(&answer, IMAGE_ARCHIVE_UNSERVED, "digest", "no store");
+    assert_eq!(
+        recorded(&unserved, SUBJECT, &operation),
+        OperationState::Refused
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_oci_blob_off_its_descriptor_size_is_a_size_mismatch_and_removes_the_record() {
+    let (_directory, app, memory) = image_app(DEPLOYMENT, oci_served);
+    let image = Oci::new();
+    let digest = image.digest();
+    let created = create_oci(&app, &operation_id(), &digest, image.size()).await;
+    assert_eq!(created.0, StatusCode::CREATED, "{}", created.1);
+    let sent = blob_chunk(&app, &digest, None, 0, &image.manifest).await;
+    assert_eq!(sent.0, StatusCode::OK, "{}", sent.1);
+    // The config one byte long and the layer one byte short: the total is `size_bytes`.
+    let mut config = image.config.clone();
+    config.push(b' ');
+    let sent = blob_chunk(&app, &digest, Some(&digest_of(&image.config)), 0, &config).await;
+    assert_eq!(sent.0, StatusCode::OK, "{}", sent.1);
+    let layer = &image.layer[..image.layer.len() - 1];
+    let sent = blob_chunk(&app, &digest, Some(&digest_of(&image.layer)), 0, layer).await;
+    assert_eq!(
+        sent.1["result"]["received_bytes"],
+        image.size(),
+        "{}",
+        sent.1
+    );
+    let operation = operation_id();
+    let answer = mutate(
+        &app,
+        SUBJECT,
+        "POST",
+        &format!("/v1/images/{digest}/complete"),
+        &operation,
+        json!({}),
+    )
+    .await;
+    // The row's code, status and class at `image`; the message is the blob's own, naming its
+    // digest, its descriptor size and its staged size.
+    let row = image_refusal(IMAGE_SIZE_MISMATCH).expect("a row");
+    assert_eq!(answer.0.as_u16(), row.status, "{}", answer.1);
+    assert_eq!(
+        answer.1["error"]["code"], IMAGE_SIZE_MISMATCH,
+        "{}",
+        answer.1
+    );
+    assert_eq!(answer.1["error"]["address"], "image", "{}", answer.1);
+    let message = answer.1["error"]["message"].as_str().expect("message");
+    let config_digest = digest_of(&image.config);
+    let expected = substrate_wire::image_blob_size_mismatch_message(
+        &config_digest,
+        image.config.len() as u64,
+        config.len() as u64,
+    );
+    assert_eq!(message, expected);
+    // The driver's refusal at the complete is the accepted operation's error, and the record
+    // goes with it (`finish_removing`).
+    assert_eq!(
+        recorded(&app, SUBJECT, &operation),
+        OperationState::Terminal
+    );
+    let read = call(&app, SUBJECT, "GET", &format!("/v1/images/{digest}"), None).await;
+    assert_refusal(&read, IMAGE_NOT_FOUND, "digest", "after the refusal");
+    assert!(memory.uploads.lock().is_empty());
+    assert!(memory.trees.lock().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_oci_upload_short_of_its_size_is_a_size_mismatch_and_continues() {
+    let (_directory, app, memory) = image_app(DEPLOYMENT, oci_served);
+    let image = Oci::new();
+    let digest = image.digest();
+    create_oci(&app, &operation_id(), &digest, image.size()).await;
+    // The layer first, then the config, then the manifest short of its last byte.
+    blob_chunk(
+        &app,
+        &digest,
+        Some(&digest_of(&image.layer)),
+        0,
+        &image.layer,
+    )
+    .await;
+    blob_chunk(
+        &app,
+        &digest,
+        Some(&digest_of(&image.config)),
+        0,
+        &image.config,
+    )
+    .await;
+    let last = image.manifest.len() - 1;
+    let sent = blob_chunk(&app, &digest, Some(&digest), 0, &image.manifest[..last]).await;
+    assert_eq!(sent.0, StatusCode::OK, "{}", sent.1);
+    let short = complete(&app, &digest).await;
+    assert_refusal(&short, IMAGE_SIZE_MISMATCH, "size_bytes", "one byte short");
+    let read = call(&app, SUBJECT, "GET", &format!("/v1/images/{digest}"), None).await;
+    assert_eq!(read.1["result"]["state"], "receiving", "{}", read.1);
+    assert_eq!(read.1["result"]["received_bytes"], image.size() - 1);
+    let sent = blob_chunk(&app, &digest, None, last as u64, &image.manifest[last..]).await;
+    assert_eq!(
+        sent.1["result"]["received_bytes"],
+        image.size(),
+        "{}",
+        sent.1
+    );
+    let completed = complete(&app, &digest).await;
+    assert_eq!(
+        completed.1["result"]["state"], "available",
+        "{}",
+        completed.1
+    );
+    assert!(memory.trees.lock().contains(&digest));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_chunk_names_its_blob_by_digest_and_an_archive_takes_one() {
+    let (_directory, app, _memory) = image_app(DEPLOYMENT, oci_served);
+    let bytes = b"an archive".to_vec();
+    let digest = digest_of(&bytes);
+    create(&app, SUBJECT, &digest, bytes.len() as u64).await;
+    let invalid = blob_chunk(&app, &digest, Some("sha256:ABC"), 0, b"x").await;
+    assert_refusal(&invalid, IMAGE_DIGEST_INVALID, "blob", "a malformed blob");
+    let other = format!("sha256:{}", "d".repeat(64));
+    let second = blob_chunk(&app, &digest, Some(&other), 0, b"x").await;
+    assert_refusal(
+        &second,
+        IMAGE_LAYERS_EXCEEDED,
+        "blob",
+        "a second blob of an archive",
+    );
+    // Its own digest is the archive.
+    let own = blob_chunk(&app, &digest, Some(&digest), 0, &bytes).await;
+    assert_eq!(own.1["result"]["received_bytes"], bytes.len(), "{}", own.1);
+    let completed = complete(&app, &digest).await;
+    assert_eq!(
+        completed.1["result"]["state"], "available",
+        "{}",
+        completed.1
+    );
 }

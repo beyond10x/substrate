@@ -775,7 +775,8 @@ echo "delegated-lane: shipped daemon ${daemon_bin}"
 # would exit 0 too.
 SUBSTRATE_TEST_DAEMON="${daemon_bin}" require_executed -p b10x-substrate-sdk managed \
   'sdk writable root delegated: executed' \
-  'sdk workdir delegated: executed'
+  'sdk workdir delegated: executed' \
+  'sdk oci image delegated: executed'
 
 # The CLI's retried `session signal` signals a live session, retires it and signals again under
 # the same operation id. Its retried `exec run` runs a program, destroys the workspace, runs
@@ -872,7 +873,15 @@ for line in \
   'runtime images digest mismatch leaves nothing: executed' \
   'runtime images chunk out of order: executed' \
   'runtime images delete while held: executed' \
-  'runtime images parent component: executed'; do
+  'runtime images parent component: executed' \
+  'runtime images oci-layers: executed' \
+  'runtime images oci blobs gone after publish: executed' \
+  'runtime images oci digest mismatch leaves nothing: executed' \
+  'runtime images oci index: executed' \
+  'runtime images oci zstd layer: executed' \
+  'runtime images oci parent component: executed' \
+  'runtime images oci layers exceeded: executed' \
+  'runtime images oci-many-layers: executed'; do
   if ! grep -qF "${line}" <<<"${vectors_log}"; then
     echo "delegated-lane: runtime_vectors did not print '${line}'" >&2
     exit 1

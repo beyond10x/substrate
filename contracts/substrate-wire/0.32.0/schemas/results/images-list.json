@@ -1,0 +1,18 @@
+{
+  "$id": "urn:b10x:substrate-wire:0.32.0:result:images-list",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "items": {
+      "items": {
+        "$ref": "../resource.json#/$defs/image"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "items"
+  ],
+  "title": "images-list operation result",
+  "type": "object"
+}

@@ -176,7 +176,11 @@ pub(crate) fn probe_host(
     // and one throwaway run on an image, gated on the floor the run rides. Nothing is opened or
     // probed where no store is configured.
     let images = crate::open_images(config, exec && workspace);
+    // ADR 0059 decision 9: beside the store, a throwaway OCI image of two layers, one whiting out
+    // an entry of the other, unpacked in a store of its own and a run that read a file of it.
+    let image_oci = images.is_some() && crate::image::oci_mechanism_is_provable(&config.bubblewrap);
     let facts = CapabilityFacts {
+        image_oci: image_oci.then_some(true),
         image_archive: images.as_ref().map(|store| {
             let limits = store.limits();
             substrate_wire::ImageArchiveFacts {

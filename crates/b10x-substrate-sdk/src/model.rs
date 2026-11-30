@@ -77,6 +77,14 @@ impl Machine {
             .filter(|property| self.facts.proves(*property))
             .collect()
     }
+
+    /// Whether the daemon proved an OCI image (ADR 0059 decision 9): the snapshot states the
+    /// `image.oci` fact. Where it is false, an upload of an OCI layout is refused
+    /// `image.oci-unserved`, or `image.archive-unserved` where no image store was proved.
+    #[must_use]
+    pub fn image_oci(&self) -> bool {
+        self.facts.image_oci == Some(true)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -815,6 +823,8 @@ pub(crate) struct LinkedChildConfig {
     pub cgroup_root: Option<String>,
     pub bubblewrap: String,
     pub event_retention: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image_store: Option<String>,
 }
 
 #[cfg(feature = "linked-daemon")]
@@ -835,6 +845,8 @@ impl<'de> Deserialize<'de> for LinkedChildConfig {
             cgroup_root: Option<String>,
             bubblewrap: String,
             event_retention: u64,
+            #[serde(default)]
+            image_store: Option<String>,
         }
         let fields = Fields::deserialize(deserializer)?;
         Ok(Self {
@@ -847,6 +859,7 @@ impl<'de> Deserialize<'de> for LinkedChildConfig {
             cgroup_root: fields.cgroup_root,
             bubblewrap: fields.bubblewrap,
             event_retention: fields.event_retention,
+            image_store: fields.image_store,
         })
     }
 }

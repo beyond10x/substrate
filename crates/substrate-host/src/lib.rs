@@ -1053,17 +1053,27 @@ pub trait Driver: Send + Sync {
         DispatchOutcome::NotDispatched(image_unserved())
     }
 
-    /// Starts receiving one image archive under `upload`, a key the daemon chose and records
-    /// (ADR 0055 decision 2). A driver without the image store refuses `image.archive-unserved`.
-    async fn image_upload_begin(&self, _upload: &str) -> Result<(), DriverError> {
+    /// Starts receiving one image of `kind` under `upload`, a key the daemon chose and records
+    /// (ADR 0055 decision 2, ADR 0059 decision 3). A driver without the image store refuses
+    /// `image.archive-unserved`, and one that did not prove an OCI image `image.oci-unserved` for
+    /// `kind` `oci`.
+    async fn image_upload_begin(
+        &self,
+        _upload: &str,
+        _kind: substrate_wire::ImageKind,
+    ) -> Result<(), DriverError> {
         Err(image_unserved())
     }
 
-    /// Appends `bytes` at `offset` to the upload `upload` and answers the bytes it received;
-    /// `image.chunk-out-of-order` (409) where `offset` is not that count.
+    /// Appends `bytes` at `offset` to the blob `blob` of the upload `upload` and answers the
+    /// bytes of every blob it received; `None` is the upload's own blob, the archive or the
+    /// manifest. `image.chunk-out-of-order` (409) where `offset` is not the bytes of that blob
+    /// received, `image.layers-exceeded` (422) for a chunk that opens a blob past the upload's
+    /// count; neither ends the upload.
     async fn image_upload_append(
         &self,
         _upload: &str,
+        _blob: Option<&str>,
         _offset: u64,
         _bytes: &[u8],
     ) -> Result<u64, DriverError> {
@@ -2283,23 +2293,31 @@ impl Driver for HostDriver {
             .await
     }
 
-    async fn image_upload_begin(&self, upload: &str) -> Result<(), DriverError> {
-        self.image_uploads.begin(self.images.as_ref(), upload)
+    async fn image_upload_begin(
+        &self,
+        upload: &str,
+        kind: substrate_wire::ImageKind,
+    ) -> Result<(), DriverError> {
+        let oci = self.capability.facts.image_oci == Some(true);
+        self.image_uploads
+            .begin(self.images.as_ref(), oci, upload, kind)
     }
 
     async fn image_upload_append(
         &self,
         upload: &str,
+        blob: Option<&str>,
         offset: u64,
         bytes: &[u8],
     ) -> Result<u64, DriverError> {
         let permit = self.image_blocking_permit().await?;
         let uploads = Arc::clone(&self.image_uploads);
         let upload = upload.to_owned();
+        let blob = blob.map(str::to_owned);
         let bytes = bytes.to_vec();
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            uploads.append(&upload, offset, &bytes)
+            uploads.append(&upload, blob.as_deref(), offset, &bytes)
         })
         .await
         .map_err(|error| DriverError::failed("image.store-failed", error.to_string()))?

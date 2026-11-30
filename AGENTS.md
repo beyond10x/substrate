@@ -43,7 +43,18 @@ Each is a claim that can be checked. Breaking one is a design change, not a refa
 5. **Operations are durable before driver dispatch**
    (`adr/0005-operations-are-durable-before-driver-dispatch.md`).
 6. **Every released contract bundle directory is immutable.** `contracts/substrate-wire/0.1.0`
-   through `0.31.0` exist; `0.31.0` adds six routes and publishes ADR 0055's images: a root
+   through `0.32.0` exist; `0.32.0` adds no route and publishes ADR 0059's OCI images received as
+   blobs by digest: the optional `kind` (`archive` or `oci`) on `images.create`, an `oci` record
+   named by the digest of its manifest with `size_bytes` every blob summed; the optional `blob` on
+   `images.chunk`, each blob counting its own offset, at most `MAX_IMAGE_BLOBS` (130) blobs per
+   record, its manifest, its config and `MAX_IMAGE_LAYERS` (128) layers, and one blob for an
+   archive; the optional fact `image.oci`, published only after a throwaway two-layer image
+   unpacked with its whiteout applied and a run read a file of it; and the four codes of
+   `OCI_IMAGE_REFUSALS`, each with a vector. The complete is unchanged on the wire. Each is held
+   to its wire constant and row by `cargo xtask check-bundle 0.32.0`
+   (`xtask/src/bundle/oci_images.rs`), which binds every later bundle too. A create or chunk
+   without the new members serializes and hashes as on `0.31.0`;
+   `0.31.0` adds six routes and publishes ADR 0055's images: a root
    filesystem received as a gzip-compressed tar in chunks inside the ordinary envelope, named by
    the sha256 of its bytes and unpacked once per digest, through `images.create`, `images.chunk`,
    `images.complete`, `images.delete`, `images.get` and `images.list` under `/v1/images`, all
@@ -498,7 +509,7 @@ a list, and the six lexical writable-root refusals (422) of ADR 0038 with
 `exec.writable-roots-host-unserved` and `exec.writable-roots-git-unserved` (501), which both lanes
 answer for a host root the daemon did not declare and for every Git root, and the portable lane
 also for the one host root the runner declares, which it cannot prove without confinement — across
-160 cases, and its delegated lane 244, whose four writable-root cases bind that declared root and
+161 cases, and its delegated lane 252, whose four writable-root cases bind that declared root and
 check the host side: the write lands, its parent and sibling do not change, a working directory
 beneath the mount runs there, and the declared path swapped for a symlink is
 `exec.writable-root-not-a-directory` (422). Its read-only-root cases (ADR 0010, bundle `0.23.0`): portable, the `exec.read-only-roots` fact is absent, one root is refused `exec.sandbox-unavailable` (501) by the daemon before dispatch and nine roots are `exec.read-only-root-invalid` (422), the lexical rule checked first; delegated, the fact is `{"max_roots": 8}` (bundle `0.27.0`), eight roots are bound, read and refused writes, listed in the applied record and left unchanged on the host, a ninth is `exec.read-only-root-invalid` (422), and an absent host path is `exec.read-only-root-absent` (422) while a plain file and a symlink to a directory are `exec.read-only-root-not-a-directory` (422). Both totals also count a second daemon that declares a

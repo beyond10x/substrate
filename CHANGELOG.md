@@ -9,8 +9,28 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
+- Contract bundle `substrate-wire/0.32.0` (ADR 0059), which the daemon and the Rust SDK
+  advertise. It adds no route and keeps the 51 routes of `0.31.0`. It publishes OCI images
+  received as blobs by digest: `images.create` takes the optional `kind` (`archive`, the default,
+  or `oci`), an `oci` record is named by the digest of its manifest and its `size_bytes` is every
+  blob summed, and `images.chunk` takes the optional `blob`, the digest of the config or a layer,
+  each blob counting its own offset. An `oci` record stages at most `MAX_IMAGE_BLOBS` (130) blobs:
+  its manifest, its config and `MAX_IMAGE_LAYERS` (128) layers; an archive is one blob. The
+  complete is unchanged on the wire: it compares the total size and the manifest digest, then each
+  descriptor with its staged blob (size, then digest), applies the `tar` and `tar+gzip` layers in
+  manifest order with their whiteouts into one tree, and removes every staged blob once the tree
+  is published. The optional fact `image.oci` is published only where a throwaway two-layer image
+  unpacked with its whiteout applied and a run on it read a file. Four refusals are published with
+  a vector each: `image.oci-unserved` (501), `image.index-unserved` (422),
+  `image.layer-media-type-unserved` (422) and `image.layers-exceeded` (422). A create or chunk
+  without the new members serializes and hashes as on `0.31.0`. `cargo xtask check-bundle 0.32.0`
+  holds each to its wire constant and row (`xtask/src/bundle/oci_images.rs`).
+- The Rust SDK's image client: `Client::upload_image_archive`, `Client::upload_oci_layout` (the
+  one manifest an OCI image layout's `index.json` names), `Client::get_image` and
+  `Client::delete_image`; `CommandBuilder::image` and `PipeSessionBuilder::image` start a run on
+  an image; `Machine::image_oci()`; and `ManagedDaemonBuilder::image_store`.
 - Contract bundle `substrate-wire/0.31.0` (ADR 0055), which the daemon and the Rust SDK
-  advertise. It adds six routes and keeps the 45 routes of `0.30.0`. It publishes images: a root
+  advertised before `0.32.0`. It adds six routes and keeps the 45 routes of `0.30.0`. It publishes images: a root
   filesystem received as a gzip-compressed tar in chunks, named by the sha256 of its bytes
   (`sha256:` and 64 lower-case hex digits), unpacked once per digest and shared by every subject
   that holds a record of it. The routes are `images.create` (`POST /v1/images`), `images.chunk`

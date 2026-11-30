@@ -6,6 +6,7 @@
 )]
 
 mod http_pool;
+mod images;
 mod managed;
 mod model;
 #[cfg(test)]
@@ -45,14 +46,14 @@ pub use substrate_wire::{
     ConfinementRequires, DigestedFileSlice, DirectoryEntry, DirectoryEntryKind, DirectoryPage,
     ExecMeasurement, ExecUsage, ExecutionCapsuleInput, ExpectedFileState, FileEditInput,
     FileMutationResult, FilePatchInput, GitBaselineFile, GitChange, GitChangeSet, GitChangeSide,
-    GitChangeStatus, GitChangesQuery, GitSource, GitSourceEnvelope, LinePatchEdit,
-    MAX_EVENT_PAGE_ITEMS, MAX_FILE_BYTES, MAX_IO_BYTES, MAX_LIST_ITEMS, MAX_PTY_WINDOW_COLUMNS,
-    MAX_PTY_WINDOW_ROWS, MAX_SNAPSHOT_PAGE_ITEMS, MAX_WRITABLE_ROOTS, MetricsResourceKind,
-    PipeSessionCapabilities, ProcessStreamEnd, ProcessStreamGap, ProcessStreamItem,
-    ProcessStreamItemKind, PtyWindow, RESOURCE_USAGE_SAMPLE_INTERVAL_MS, ReadOnlyFile,
-    ReadOnlyRoot, SecretSlotRequest, SessionAttachmentState, SessionMode, SnapshotMetadata,
-    SnapshotPage, StorageLimit, TextMatchPolicy, UnifiedDiff, WorkspaceAccess, WorkspaceTree,
-    WorkspaceTreeEntry, WritableGitRoot, WritableHostRoot, WritableRoot,
+    GitChangeStatus, GitChangesQuery, GitSource, GitSourceEnvelope, Image, ImageAbsence, ImageKind,
+    ImageState, LinePatchEdit, MAX_EVENT_PAGE_ITEMS, MAX_FILE_BYTES, MAX_IO_BYTES, MAX_LIST_ITEMS,
+    MAX_PTY_WINDOW_COLUMNS, MAX_PTY_WINDOW_ROWS, MAX_SNAPSHOT_PAGE_ITEMS, MAX_WRITABLE_ROOTS,
+    MetricsResourceKind, PipeSessionCapabilities, ProcessStreamEnd, ProcessStreamGap,
+    ProcessStreamItem, ProcessStreamItemKind, PtyWindow, RESOURCE_USAGE_SAMPLE_INTERVAL_MS,
+    ReadOnlyFile, ReadOnlyRoot, SecretSlotRequest, SessionAttachmentState, SessionMode,
+    SnapshotMetadata, SnapshotPage, StorageLimit, TextMatchPolicy, UnifiedDiff, WorkspaceAccess,
+    WorkspaceTree, WorkspaceTreeEntry, WritableGitRoot, WritableHostRoot, WritableRoot,
 };
 pub use transport::{EventStream, MetricsStream, ProcessEventStream, RemoteEndpoint};
 
@@ -901,6 +902,7 @@ impl Client {
             client: self.clone(),
             workspace_id: workspace.into(),
             argv: vec![program.into()],
+            image: None,
             allowed_environment: Vec::new(),
             environment: BTreeMap::new(),
             workspace_access: WorkspaceAccess::default(),
@@ -927,6 +929,7 @@ impl Workspace {
             capture: substrate_wire::CaptureMode::Recorded,
             workspace: self.clone(),
             argv: vec![program.into()],
+            image: None,
             allowed_environment: Vec::new(),
             environment: BTreeMap::new(),
             workspace_access: WorkspaceAccess::default(),
@@ -1356,6 +1359,7 @@ pub struct CommandBuilder {
     client: Client,
     workspace_id: String,
     argv: Vec<String>,
+    image: Option<substrate_wire::ImageRef>,
     allowed_environment: Vec<BaselineEnvironment>,
     environment: BTreeMap<String, String>,
     workspace_access: WorkspaceAccess,
@@ -1379,6 +1383,7 @@ pub struct PipeSessionBuilder {
     capture: substrate_wire::CaptureMode,
     workspace: Workspace,
     argv: Vec<String>,
+    image: Option<substrate_wire::ImageRef>,
     allowed_environment: Vec<BaselineEnvironment>,
     environment: BTreeMap<String, String>,
     workspace_access: WorkspaceAccess,
@@ -1523,6 +1528,17 @@ impl PipeSessionBuilder {
         self
     }
 
+    /// Runs the program on the subject's available image of `digest` (ADR 0055 decision 7): an archive
+    /// by the sha256 of its bytes, or an OCI image by the digest of its manifest (ADR 0059). The
+    /// daemon answers a digest it does not hold `image.not-found`, and one of another form
+    /// `image.digest-invalid`.
+    pub fn image(mut self, digest: impl Into<String>) -> Self {
+        self.image = Some(substrate_wire::ImageRef {
+            digest: digest.into(),
+        });
+        self
+    }
+
     pub fn policy(mut self, policy: ExecutionPolicy) -> Self {
         self.policy = Some(policy);
         self
@@ -1590,7 +1606,7 @@ impl PipeSessionBuilder {
         }
         let (aperture, apertures) = aperture_selection(self.apertures);
         let exec = substrate_wire::ExecStartInput {
-            image: None,
+            image: self.image,
             writable_roots: self.writable_roots,
             workspace: self.workspace.observed.id.clone(),
             argv: self.argv,
@@ -2040,6 +2056,17 @@ impl CommandBuilder {
         self
     }
 
+    /// Runs the program on the subject's available image of `digest` (ADR 0055 decision 7): an archive
+    /// by the sha256 of its bytes, or an OCI image by the digest of its manifest (ADR 0059). The
+    /// daemon answers a digest it does not hold `image.not-found`, and one of another form
+    /// `image.digest-invalid`.
+    pub fn image(mut self, digest: impl Into<String>) -> Self {
+        self.image = Some(substrate_wire::ImageRef {
+            digest: digest.into(),
+        });
+        self
+    }
+
     pub fn policy(mut self, policy: ExecutionPolicy) -> Self {
         self.policy = Some(policy);
         self
@@ -2087,7 +2114,7 @@ impl CommandBuilder {
         let capability_snapshot = self.client.machine().capability_snapshot;
         let (aperture, apertures) = aperture_selection(self.apertures);
         let input = substrate_wire::ExecStartInput {
-            image: None,
+            image: self.image,
             writable_roots: self.writable_roots,
             workspace: self.workspace_id,
             argv: self.argv,
@@ -2550,7 +2577,7 @@ mod tests {
         let socket = temporary.path().join("daemon.sock");
         let listener = UnixListener::bind(&socket).expect("bind fake daemon");
         let vector: Value = serde_json::from_str(include_str!(
-            "../../../contracts/substrate-wire/0.31.0/vectors/http/machine-probe.json"
+            "../../../contracts/substrate-wire/0.32.0/vectors/http/machine-probe.json"
         ))
         .expect("machine vector");
         let machine = serde_json::to_vec(
@@ -2700,7 +2727,7 @@ mod tests {
         let socket = temporary.path().join("daemon.sock");
         let listener = UnixListener::bind(&socket).expect("bind fake daemon");
         let vector: Value = serde_json::from_str(include_str!(
-            "../../../contracts/substrate-wire/0.31.0/vectors/http/machine-probe.json"
+            "../../../contracts/substrate-wire/0.32.0/vectors/http/machine-probe.json"
         ))
         .expect("machine vector");
         let machine = serde_json::to_vec(
@@ -2866,7 +2893,7 @@ mod tests {
         let socket = temporary.path().join("daemon.sock");
         let listener = UnixListener::bind(&socket).expect("bind fake daemon");
         let vector: Value = serde_json::from_str(include_str!(
-            "../../../contracts/substrate-wire/0.31.0/vectors/http/machine-probe.json"
+            "../../../contracts/substrate-wire/0.32.0/vectors/http/machine-probe.json"
         ))
         .expect("machine vector");
         let machine = serde_json::to_vec(
@@ -3010,7 +3037,7 @@ mod tests {
         let socket = temporary.path().join("daemon.sock");
         let listener = UnixListener::bind(&socket).expect("bind fake daemon");
         let vector: Value = serde_json::from_str(include_str!(
-            "../../../contracts/substrate-wire/0.31.0/vectors/http/machine-probe.json"
+            "../../../contracts/substrate-wire/0.32.0/vectors/http/machine-probe.json"
         ))
         .expect("machine vector");
         let machine = serde_json::to_vec(
@@ -3169,7 +3196,7 @@ mod tests {
         let socket = temporary.path().join("daemon.sock");
         let listener = UnixListener::bind(&socket).expect("bind fake daemon");
         let vector: Value = serde_json::from_str(include_str!(
-            "../../../contracts/substrate-wire/0.31.0/vectors/http/machine-probe.json"
+            "../../../contracts/substrate-wire/0.32.0/vectors/http/machine-probe.json"
         ))
         .expect("machine vector");
         let machine = serde_json::to_vec(
@@ -3344,7 +3371,7 @@ mod tests {
         let socket = temporary.path().join("daemon.sock");
         let listener = UnixListener::bind(&socket).expect("bind fake daemon");
         let vector: Value = serde_json::from_str(include_str!(
-            "../../../contracts/substrate-wire/0.31.0/vectors/http/machine-probe.json"
+            "../../../contracts/substrate-wire/0.32.0/vectors/http/machine-probe.json"
         ))
         .expect("machine vector");
         let machine = serde_json::to_vec(
@@ -3543,7 +3570,7 @@ mod tests {
         let socket = temporary.path().join("daemon.sock");
         let listener = UnixListener::bind(&socket).expect("bind fake daemon");
         let vector: Value = serde_json::from_str(include_str!(
-            "../../../contracts/substrate-wire/0.31.0/vectors/http/machine-probe.json"
+            "../../../contracts/substrate-wire/0.32.0/vectors/http/machine-probe.json"
         ))
         .expect("machine vector");
         let machine = serde_json::to_vec(
@@ -3749,7 +3776,7 @@ mod tests {
         let listener = UnixListener::bind(&socket).expect("bind fake daemon");
         let machine = serde_json::to_vec(
             serde_json::from_str::<Value>(include_str!(
-                "../../../contracts/substrate-wire/0.31.0/vectors/http/machine-probe.json"
+                "../../../contracts/substrate-wire/0.32.0/vectors/http/machine-probe.json"
             ))
             .expect("machine vector")
             .pointer("/expected/response/body")
@@ -3795,7 +3822,7 @@ mod tests {
             .into(),
         };
         let exec_vector = result_of(include_str!(
-            "../../../contracts/substrate-wire/0.31.0/vectors/http/exec-get.json"
+            "../../../contracts/substrate-wire/0.32.0/vectors/http/exec-get.json"
         ));
         let exec_of = |word: &str| {
             let mut observed = exec_vector.clone();
@@ -3808,7 +3835,7 @@ mod tests {
             }
         };
         let session_vector = result_of(include_str!(
-            "../../../contracts/substrate-wire/0.31.0/vectors/http/pipe-session-start.json"
+            "../../../contracts/substrate-wire/0.32.0/vectors/http/pipe-session-start.json"
         ));
         let session_of = |word: &str| {
             let mut observed = session_vector.clone();

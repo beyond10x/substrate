@@ -8,8 +8,9 @@ use crate::{
     ErrorClass, IMAGE_ARCHIVE_INVALID, IMAGE_ARCHIVE_LIMIT, IMAGE_ARCHIVE_UNSERVED,
     IMAGE_CHUNK_OUT_OF_ORDER, IMAGE_DIGEST_INVALID, IMAGE_DIGEST_MISMATCH, IMAGE_DIGEST_PREFIX,
     IMAGE_ENTRY_REFUSED, IMAGE_ENV_PWD_UNSERVED, IMAGE_EXEC_LISTS_UNSERVED, IMAGE_IN_USE,
-    IMAGE_LIMIT, IMAGE_MOUNT_TARGET_ABSENT, IMAGE_NOT_FOUND, IMAGE_SIZE_MISMATCH, IMAGE_STORE_FULL,
-    IMAGE_VIEW_ENTRIES_EXCEEDED,
+    IMAGE_INDEX_UNSERVED, IMAGE_LAYER_MEDIA_TYPE_UNSERVED, IMAGE_LAYERS_EXCEEDED, IMAGE_LIMIT,
+    IMAGE_MOUNT_TARGET_ABSENT, IMAGE_NOT_FOUND, IMAGE_OCI_UNSERVED, IMAGE_SIZE_MISMATCH,
+    IMAGE_STORE_FULL, IMAGE_VIEW_ENTRIES_EXCEEDED,
 };
 
 /// An image named by its digest: the start member `image` and the applied record's echo of it.
@@ -85,23 +86,65 @@ pub struct Image {
     pub created_at: DateTime<Utc>,
 }
 
-/// The input of `images.create` (ADR 0055 decision 2).
+/// What an image record receives (ADR 0059 decision 3, bundle `0.32.0`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ImageKind {
+    /// One gzip-compressed tar named by the sha256 of its bytes (ADR 0055).
+    #[default]
+    Archive,
+    /// An OCI image named by the digest of its manifest, received as the manifest, its config and
+    /// its layers, each a blob by its own digest (ADR 0059).
+    Oci,
+}
+
+impl ImageKind {
+    /// The word the input states.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Archive => "archive",
+            Self::Oci => "oci",
+        }
+    }
+
+    /// The most blobs one record of this kind stages: one for an archive, the manifest, the
+    /// config and [`crate::MAX_IMAGE_LAYERS`] layers for an OCI image.
+    #[must_use]
+    pub const fn max_blobs(self) -> u64 {
+        match self {
+            Self::Archive => 1,
+            Self::Oci => crate::MAX_IMAGE_BLOBS,
+        }
+    }
+}
+
+/// The input of `images.create` (ADR 0055 decision 2; `kind` from bundle `0.32.0`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ImageCreateInput {
+    /// The archive's digest, or for an OCI image the digest of its manifest.
     pub digest: String,
-    /// The archive's size in bytes, 1 to the fact's `max_archive_bytes`.
+    /// The archive's size in bytes, or for an OCI image the bytes of its manifest, config and
+    /// layers summed: 1 to the fact's `max_archive_bytes`.
     pub size_bytes: u64,
+    /// `archive` where absent. A create without it serializes as on `0.31.0`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<ImageKind>,
 }
 
-/// The input of `images.chunk` (ADR 0055 decision 2).
+/// The input of `images.chunk` (ADR 0055 decision 2; `blob` from bundle `0.32.0`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ImageChunkInput {
-    /// The bytes the image received before this chunk.
+    /// The bytes of this blob the image received before this chunk.
     pub offset: u64,
     /// Standard base64 of 1 to [`crate::MAX_IMAGE_CHUNK_BYTES`] archive bytes.
     pub content: String,
+    /// The digest of the blob this chunk belongs to; absent, the record's own digest (the archive,
+    /// or the manifest). A chunk without it serializes as on `0.31.0`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blob: Option<String>,
 }
 
 /// The result of `images.chunk`.
@@ -253,11 +296,47 @@ pub const IMAGE_REFUSALS: [ImageRefusal; 16] = [
     },
 ];
 
-/// The row of `code` in [`IMAGE_REFUSALS`].
+/// The refusals of ADR 0059 that bundle `0.32.0` adds for OCI images, each beside the sixteen of
+/// [`IMAGE_REFUSALS`], which `0.31.0` publishes and every later bundle keeps.
+pub const OCI_IMAGE_REFUSALS: [ImageRefusal; 4] = [
+    ImageRefusal {
+        code: IMAGE_OCI_UNSERVED,
+        status: 501,
+        class: ErrorClass::Unserved,
+        message: Some(
+            "This host did not prove that an OCI image unpacks and a run reads a file of it, so \
+             no OCI image is received.",
+        ),
+    },
+    ImageRefusal {
+        code: IMAGE_INDEX_UNSERVED,
+        status: 422,
+        class: ErrorClass::Refused,
+        message: Some(
+            "The manifest is an image index or a manifest list; name the manifest of one \
+             platform.",
+        ),
+    },
+    ImageRefusal {
+        code: IMAGE_LAYER_MEDIA_TYPE_UNSERVED,
+        status: 422,
+        class: ErrorClass::Refused,
+        message: None,
+    },
+    ImageRefusal {
+        code: IMAGE_LAYERS_EXCEEDED,
+        status: 422,
+        class: ErrorClass::Refused,
+        message: None,
+    },
+];
+
+/// The row of `code` in [`IMAGE_REFUSALS`] or [`OCI_IMAGE_REFUSALS`].
 #[must_use]
 pub fn image_refusal(code: &str) -> Option<ImageRefusal> {
     IMAGE_REFUSALS
         .iter()
+        .chain(OCI_IMAGE_REFUSALS.iter())
         .find(|refusal| refusal.code == code)
         .copied()
 }
@@ -268,6 +347,26 @@ pub fn image_digest_mismatch_message(observed: &str) -> String {
     format!(
         "The archive's digest is {observed}, not the digest the create named; the image and its \
          bytes were removed."
+    )
+}
+
+/// The message of `image.digest-mismatch` for a blob of an OCI image whose bytes are not those of
+/// its descriptor `blob`: it states the digest the daemon observed.
+#[must_use]
+pub fn image_blob_digest_mismatch_message(blob: &str, observed: &str) -> String {
+    format!(
+        "The digest of the blob {blob} is {observed}, not the digest its descriptor names; the \
+         image and its bytes were removed."
+    )
+}
+
+/// The message of `image.size-mismatch` for a blob of an OCI image staged at a size other than
+/// its descriptor's: a blob never sent has 0 bytes.
+#[must_use]
+pub fn image_blob_size_mismatch_message(blob: &str, expected: u64, staged: u64) -> String {
+    format!(
+        "The blob {blob} has {staged} bytes staged, and its descriptor states {expected}; the \
+         image and its bytes were removed."
     )
 }
 
@@ -296,7 +395,7 @@ mod tests {
     #[test]
     fn every_refusal_is_listed_once_with_the_status_of_its_class() {
         let mut codes = std::collections::BTreeSet::new();
-        for refusal in IMAGE_REFUSALS {
+        for refusal in IMAGE_REFUSALS.into_iter().chain(OCI_IMAGE_REFUSALS) {
             assert!(codes.insert(refusal.code), "{} twice", refusal.code);
             let expected = match refusal.class {
                 ErrorClass::Refused => [404, 422].as_slice(),

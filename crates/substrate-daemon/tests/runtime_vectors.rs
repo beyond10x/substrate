@@ -43,19 +43,22 @@ use tokio::net::UnixStream;
 use tokio::process::{Child, Command};
 use tokio::task::JoinHandle;
 
+#[path = "../../../test-support/image_archive.rs"]
+mod image_archive;
 #[path = "../../../test-support/readiness.rs"]
 mod readiness;
 #[path = "../../../test-support/unix_socket.rs"]
 mod unix_socket;
+use image_archive::{ImageTar, image_program};
 
 /// The shipped binary, built by cargo before this integration test runs.
 const DAEMON: &str = env!("CARGO_BIN_EXE_substrate-daemon");
 const CGROUP_EXEC: &str = env!("CARGO_BIN_EXE_substrate-cgroup-exec");
 const DAEMON_OVERRIDE_VARIABLE: &str = "SUBSTRATE_VECTORS_DAEMON";
 /// Pinned independently of the daemon implementation: the clean-room client verifies what ships.
-const ADVERTISED_CONTRACT: &str = "substrate-wire/0.31.0";
+const ADVERTISED_CONTRACT: &str = "substrate-wire/0.32.0";
 const ADVERTISED_CONTRACT_SHA256: &str =
-    "efe0610717191a087bda92b4123bfe08a5a3d3f6e1d880eb573a6228d5c7c993";
+    "4b5de1da76d32245ce5ecca284745e570160d1a91d4ef89394456ff0002e6988";
 
 fn daemon_binary() -> PathBuf {
     std::env::var_os(DAEMON_OVERRIDE_VARIABLE).map_or_else(|| PathBuf::from(DAEMON), PathBuf::from)
@@ -3040,7 +3043,7 @@ async fn check_promoted_route_inventory(
     let expected: BTreeSet<String> = {
         let registry = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../..")
-            .join("contracts/substrate-wire/0.31.0/operations.json");
+            .join("contracts/substrate-wire/0.32.0/operations.json");
         let document: Value = serde_json::from_slice(
             &std::fs::read(&registry).expect("promoted operation registry bytes"),
         )
@@ -9618,8 +9621,9 @@ const PROBE_IMAGE_DIGEST: &str =
 /// The image's `/etc/os-release`, which a run on it reads in place of the host's.
 const IMAGE_OS_RELEASE: &str = "ID=substrate-runtime-image\nNAME=\"the archive's own\"\n";
 
-/// The delegated cases of the images, each printing its own line.
-const IMAGE_DELEGATED_NAMES: [&str; 7] = [
+/// The delegated cases of the images, each printing its own line: the archives of ADR 0055, then
+/// the OCI images of ADR 0059 from entry 7 on.
+const IMAGE_DELEGATED_NAMES: [&str; 15] = [
     "runtime images fact",
     "runtime images upload in chunks",
     "runtime images exec reads the archive",
@@ -9627,137 +9631,220 @@ const IMAGE_DELEGATED_NAMES: [&str; 7] = [
     "runtime images chunk out of order",
     "runtime images delete while held",
     "runtime images parent component",
+    "runtime images oci-layers",
+    "runtime images oci blobs gone after publish",
+    "runtime images oci digest mismatch leaves nothing",
+    "runtime images oci index",
+    "runtime images oci zstd layer",
+    "runtime images oci parent component",
+    "runtime images oci layers exceeded",
+    "runtime images oci-many-layers",
 ];
 
-/// The program the delegated image puts in its `/bin`: `cat <path>` and `sleep <seconds>`.
-const IMAGE_PROGRAM: &str = r#"
-#include <fcntl.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <unistd.h>
+/// The upper layer's `/etc/os-release`, which a run on the OCI image reads in place of the lower
+/// layer's.
+const OCI_OS_RELEASE: &str = "ID=substrate-runtime-oci\nNAME=\"the upper layer's own\"\n";
 
-int main(int argc, char **argv) {
-    if (argc == 3 && !strcmp(argv[1], "cat")) {
-        int fd = open(argv[2], O_RDONLY);
-        if (fd < 0) return 3;
-        char buffer[4096];
-        ssize_t n;
-        while ((n = read(fd, buffer, sizeof buffer)) > 0) fwrite(buffer, 1, (size_t)n, stdout);
-        return 0;
-    }
-    if (argc == 3 && !strcmp(argv[1], "sleep")) {
-        sleep((unsigned)atoi(argv[2]));
-        return 0;
-    }
-    return 2;
-}
-"#;
+/// The media types the delegated OCI images name.
+const OCI_MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
+const OCI_INDEX: &str = "application/vnd.oci.image.index.v1+json";
+const OCI_CONFIG: &str = "application/vnd.oci.image.config.v1+json";
+const OCI_TAR: &str = "application/vnd.oci.image.layer.v1.tar";
+const OCI_TAR_GZIP: &str = "application/vnd.oci.image.layer.v1.tar+gzip";
+const OCI_TAR_ZSTD: &str = "application/vnd.oci.image.layer.v1.tar+zstd";
 
-/// A ustar archive written by hand: the clean room links no implementation, the unpacker's
-/// included.
-#[derive(Default)]
-struct ImageTar(Vec<u8>);
+/// The most bytes one chunk of an OCI blob carries here, so a layer holding the program takes
+/// several chunks, each at its own blob's offset.
+const OCI_CHUNK_BYTES: usize = 512 * 1024;
 
-impl ImageTar {
-    fn entry(mut self, name: &str, flag: u8, mode: u32, data: &[u8]) -> Self {
-        fn octal(field: &mut [u8], value: u64) {
-            let width = field.len() - 1;
-            field[..width].copy_from_slice(format!("{value:0width$o}").as_bytes());
-            field[width] = 0;
-        }
-        let mut block = [0_u8; 512];
-        block[..name.len()].copy_from_slice(name.as_bytes());
-        octal(&mut block[100..108], u64::from(mode));
-        octal(&mut block[108..116], 0);
-        octal(&mut block[116..124], 0);
-        octal(&mut block[124..136], data.len() as u64);
-        octal(&mut block[136..148], 0);
-        block[156] = flag;
-        block[257..263].copy_from_slice(b"ustar\0");
-        block[263..265].copy_from_slice(b"00");
-        block[148..156].copy_from_slice(b"        ");
-        let sum: u64 = block.iter().map(|&byte| u64::from(byte)).sum();
-        octal(&mut block[148..155], sum);
-        block[155] = b' ';
-        self.0.extend_from_slice(&block);
-        self.0.extend_from_slice(data);
-        self.0
-            .extend(std::iter::repeat_n(0, (512 - data.len() % 512) % 512));
-        self
-    }
-
-    fn directory(self, name: &str) -> Self {
-        self.entry(name, b'5', 0o755, b"")
-    }
-
-    fn file(self, name: &str, mode: u32, data: &[u8]) -> Self {
-        self.entry(name, b'0', mode, data)
-    }
-
-    /// The archive with its two end blocks, gzip-compressed in stored deflate blocks.
-    fn gzip(mut self) -> Vec<u8> {
-        self.0.extend(std::iter::repeat_n(0, 1024));
-        gzip_stored(&self.0)
-    }
+/// An OCI image built in memory: its manifest, and its config and layers as blobs by digest.
+struct OciImage {
+    manifest: Vec<u8>,
+    blobs: Vec<(String, Vec<u8>)>,
 }
 
-/// `bytes` as one gzip member whose deflate stream holds only stored blocks (RFC 1951 § 3.2.4).
-fn gzip_stored(bytes: &[u8]) -> Vec<u8> {
-    let mut crc = 0xffff_ffff_u32;
-    for &byte in bytes {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            crc = if crc & 1 == 1 {
-                (crc >> 1) ^ 0xedb8_8320
-            } else {
-                crc >> 1
-            };
+impl OciImage {
+    /// An image of `layers`, each a media type and its bytes, in the order they apply.
+    fn new(layers: &[(&str, Vec<u8>)]) -> Self {
+        let config = serde_json::to_vec(&json!({
+            "architecture": "amd64",
+            "os": "linux",
+            "rootfs": { "type": "layers", "diff_ids": [] },
+        }))
+        .expect("the config");
+        let descriptors: Vec<Value> = layers
+            .iter()
+            .map(|(media_type, bytes)| {
+                json!({
+                    "mediaType": media_type,
+                    "digest": image_digest(bytes),
+                    "size": bytes.len(),
+                })
+            })
+            .collect();
+        let manifest = serde_json::to_vec(&json!({
+            "schemaVersion": 2,
+            "mediaType": OCI_MANIFEST,
+            "config": {
+                "mediaType": OCI_CONFIG,
+                "digest": image_digest(&config),
+                "size": config.len(),
+            },
+            "layers": descriptors,
+        }))
+        .expect("the manifest");
+        let mut blobs = vec![(image_digest(&config), config)];
+        for (_, bytes) in layers {
+            let digest = image_digest(bytes);
+            if blobs.iter().all(|(named, _)| *named != digest) {
+                blobs.push((digest, bytes.clone()));
+            }
+        }
+        Self { manifest, blobs }
+    }
+
+    fn digest(&self) -> String {
+        image_digest(&self.manifest)
+    }
+
+    /// Every blob summed, the manifest included: the create's `size_bytes`.
+    fn size(&self) -> usize {
+        self.manifest.len()
+            + self
+                .blobs
+                .iter()
+                .map(|(_, bytes)| bytes.len())
+                .sum::<usize>()
+    }
+}
+
+/// Appends `bytes` to `blob` of the record `digest` at `offset`, returning the answer.
+async fn oci_chunk(
+    daemon: &Daemon,
+    digest: &str,
+    blob: Option<&str>,
+    offset: usize,
+    bytes: &[u8],
+    operation: &str,
+) -> (u16, Value) {
+    let mut input = json!({ "offset": offset, "content": BASE64.encode(bytes) });
+    if let Some(blob) = blob {
+        input["blob"] = json!(blob);
+    }
+    daemon
+        .call(
+            "POST",
+            &format!("/v1/images/{digest}/chunks"),
+            &format!("req_{operation}"),
+            Some(&mutation(operation, &input)),
+        )
+        .await
+}
+
+/// Creates the `oci` record of `manifest` at `size` bytes, sends `manifest` and each of `blobs`
+/// by its digest in chunks of [`OCI_CHUNK_BYTES`], and completes it, returning the answer of the
+/// complete.
+async fn upload_oci(
+    daemon: &Daemon,
+    manifest: &[u8],
+    blobs: &[(String, Vec<u8>)],
+    size: usize,
+    tag: &str,
+) -> (u16, Value) {
+    let digest = image_digest(manifest);
+    let operation = format!("01JOCIUPLOAD-CREATE-{tag}");
+    let (status, created) = daemon
+        .call(
+            "POST",
+            "/v1/images",
+            &format!("req_{operation}"),
+            Some(&mutation(
+                &operation,
+                &json!({ "digest": digest, "size_bytes": size, "kind": "oci" }),
+            )),
+        )
+        .await;
+    assert_eq!(status, 201, "{created}");
+    assert_eq!(created["result"]["state"], "receiving", "{created}");
+    let mut received = 0;
+    let own = (None, manifest);
+    let named = blobs
+        .iter()
+        .map(|(blob, bytes)| (Some(blob.as_str()), bytes.as_slice()));
+    for (index, (blob, bytes)) in std::iter::once(own).chain(named).enumerate() {
+        for (part, chunk) in bytes.chunks(OCI_CHUNK_BYTES).enumerate() {
+            let (status, answer) = oci_chunk(
+                daemon,
+                &digest,
+                blob,
+                part * OCI_CHUNK_BYTES,
+                chunk,
+                &format!("01JOCIUPLOAD-CHUNK-{tag}-{index}-{part}"),
+            )
+            .await;
+            assert_eq!(status, 200, "{answer}");
+            received += chunk.len();
+            assert_eq!(answer["result"]["received_bytes"], received, "{answer}");
         }
     }
-    let mut out = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff];
-    let mut blocks = bytes.chunks(65_535).peekable();
-    if blocks.peek().is_none() {
-        out.extend_from_slice(&[1, 0, 0, 0xff, 0xff]);
-    }
-    while let Some(block) = blocks.next() {
-        let length = u16::try_from(block.len()).expect("a stored block");
-        out.push(u8::from(blocks.peek().is_none()));
-        out.extend_from_slice(&length.to_le_bytes());
-        out.extend_from_slice(&(!length).to_le_bytes());
-        out.extend_from_slice(block);
-    }
-    out.extend_from_slice(&(!crc).to_le_bytes());
-    out.extend_from_slice(
-        &u32::try_from(bytes.len() % (1 << 32))
-            .expect("ISIZE")
-            .to_le_bytes(),
+    complete_image(daemon, &digest, &format!("01JOCIUPLOAD-COMPLETE-{tag}")).await
+}
+
+/// Requires `answer` to be `code` (422) at `image`, and nothing left of `digest`: no staged
+/// blob, no tree of it and no record.
+async fn expect_oci_refused(
+    daemon: &Daemon,
+    store: &Path,
+    answer: &(u16, Value),
+    code: &str,
+    digest: &str,
+) {
+    expect_error_at(answer, 422, code, "image");
+    expect_no_image(daemon, digest, &format!("req_oci_gone_{}", &digest[7..19])).await;
+    assert!(names_in(&store.join("staging")).is_empty(), "staging");
+    assert!(
+        !names_in(&store.join("trees")).contains(&digest.trim_start_matches("sha256:").to_owned()),
+        "trees"
     );
-    out
+}
+
+/// Runs `/bin/probe cat <path>` on the image `digest`, returning the exit code and stdout.
+async fn cat_on_image(
+    daemon: &Daemon,
+    workspace: &str,
+    snapshot: &str,
+    digest: &str,
+    path: &str,
+    operation: &str,
+) -> (i64, Vec<u8>) {
+    let mut start = ExecInput::new(workspace, snapshot, &["/bin/probe", "cat", path], true).build();
+    start["image"] = json!({ "digest": digest });
+    let (status, ran) = daemon
+        .call(
+            "POST",
+            "/v1/execs",
+            &format!("req_{operation}"),
+            Some(&mutation(operation, &start)),
+        )
+        .await;
+    assert_eq!(status, 200, "{ran}");
+    assert_eq!(ran["result"]["state"], "exited", "{ran}");
+    assert_eq!(
+        ran["result"]["applied"]["image"],
+        json!({ "digest": digest }),
+        "{ran}"
+    );
+    let stdout = read_output(daemon, &text(&ran["result"]["id"]), "stdout").await;
+    (
+        ran["result"]["exit"]["code"]
+            .as_i64()
+            .expect("an exit code"),
+        decoded(&stdout),
+    )
 }
 
 fn image_digest(bytes: &[u8]) -> String {
     format!("sha256:{}", sha256_hex(bytes))
-}
-
-/// [`IMAGE_PROGRAM`] built with the host's `cc` as a static program, or the reason it is not.
-fn image_program(directory: &Path) -> Result<Vec<u8>, String> {
-    let source = directory.join("image-program.c");
-    let built = directory.join("image-program");
-    std::fs::write(&source, IMAGE_PROGRAM).expect("the program's source");
-    let output = std::process::Command::new("cc")
-        .args(["-static", "-O1", "-o"])
-        .arg(&built)
-        .arg(&source)
-        .output()
-        .map_err(|error| format!("no C compiler named cc: {error}"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "cc built no static program: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
-    }
-    Ok(std::fs::read(&built).expect("the built program"))
 }
 
 /// Creates the record of `size` bytes under `digest`, requiring 201 and a receiving record.
@@ -9925,6 +10012,30 @@ async fn check_images_unserved(daemon: &Daemon, workspace: &str, machine: &Value
             daemon,
             "01JIMAGEPORTABLEUNSERVED",
             "req_image_unserved_ledger"
+        )
+        .await["state"],
+        RECORDED_BY_THE_DAEMON
+    );
+    passed += 1;
+    // An OCI image is unserved by the same name where no store was proved (ADR 0059): the
+    // archive's fact is read before the kind.
+    let oci = daemon
+        .call(
+            "POST",
+            "/v1/images",
+            "req_image_oci_unserved",
+            Some(&mutation(
+                "01JIMAGEPORTABLEOCIUNSERVED",
+                &json!({ "digest": PROBE_IMAGE_DIGEST, "size_bytes": 1, "kind": "oci" }),
+            )),
+        )
+        .await;
+    expect_error_at(&oci, 501, "image.archive-unserved", "digest");
+    assert_eq!(
+        ledger_row(
+            daemon,
+            "01JIMAGEPORTABLEOCIUNSERVED",
+            "req_image_oci_unserved_ledger"
         )
         .await["state"],
         RECORDED_BY_THE_DAEMON
@@ -10147,6 +10258,296 @@ async fn check_confined_images(
     );
     println!("{}: executed", IMAGE_DELEGATED_NAMES[6]);
     passed += 1;
+    passed + check_confined_oci_images(daemon, workspace, machine, store, program).await
+}
+
+/// The delegated OCI cases (ADR 0059), against the daemon of [`check_confined_images`], whose
+/// store holds no tree when they begin.
+#[allow(clippy::too_many_lines)] // One case after another, each against the same daemon.
+async fn check_confined_oci_images(
+    daemon: &Daemon,
+    workspace: &str,
+    machine: &Value,
+    store: &Path,
+    program: &[u8],
+) -> usize {
+    let mut passed = 0;
+    let snapshot = text(&machine["result"]["snapshot"]);
+    assert_eq!(machine["result"]["facts"]["image.oci"], true, "{machine}");
+
+    // Two layers: the upper replaces `/etc/os-release`, whites out `/etc/removed` and makes
+    // `/opt` opaque. The image reads available under its manifest digest, and a run on it reads
+    // the upper layer's file and finds neither the removed file nor any lower entry of `/opt`.
+    let lower = ImageTar::default()
+        .directory("bin")
+        .file("bin/probe", 0o755, program)
+        .directory("etc")
+        .file("etc/os-release", 0o644, IMAGE_OS_RELEASE.as_bytes())
+        .file("etc/removed", 0o644, b"the lower layer's\n")
+        .directory("opt")
+        .file("opt/lower", 0o644, b"the lower layer's\n")
+        .gzip();
+    let upper = ImageTar::default()
+        .directory("etc")
+        .file("etc/os-release", 0o644, OCI_OS_RELEASE.as_bytes())
+        .file("etc/.wh.removed", 0o644, b"")
+        .directory("opt")
+        .file("opt/.wh..wh..opq", 0o644, b"")
+        .file("opt/upper", 0o644, b"the upper layer's\n")
+        .tar();
+    let image = OciImage::new(&[(OCI_TAR_GZIP, lower), (OCI_TAR, upper)]);
+    let digest = image.digest();
+    let (status, completed) = upload_oci(
+        daemon,
+        &image.manifest,
+        &image.blobs,
+        image.size(),
+        "LAYERS",
+    )
+    .await;
+    assert_eq!(status, 200, "{completed}");
+    assert_eq!(completed["result"]["state"], "available", "{completed}");
+    assert_eq!(
+        completed["result"]["digest"],
+        digest.as_str(),
+        "{completed}"
+    );
+    let (status, read) = daemon
+        .call("GET", &format!("/v1/images/{digest}"), "req_oci_get", None)
+        .await;
+    assert_eq!(status, 200, "{read}");
+    assert_eq!(read["result"]["state"], "available", "{read}");
+    let release = cat_on_image(
+        daemon,
+        workspace,
+        &snapshot,
+        &digest,
+        "/etc/os-release",
+        "01JOCIEXECOSRELEASE",
+    )
+    .await;
+    assert_eq!(release, (0, OCI_OS_RELEASE.as_bytes().to_vec()));
+    for (path, operation) in [
+        ("/etc/removed", "01JOCIEXECREMOVED"),
+        ("/opt/lower", "01JOCIEXECOPAQUE"),
+    ] {
+        let (code, stdout) =
+            cat_on_image(daemon, workspace, &snapshot, &digest, path, operation).await;
+        assert_eq!((code, stdout.as_slice()), (3, &b""[..]), "{path}");
+    }
+    let (code, _) = cat_on_image(
+        daemon,
+        workspace,
+        &snapshot,
+        &digest,
+        "/opt/upper",
+        "01JOCIEXECUPPERFILE",
+    )
+    .await;
+    assert_eq!(code, 0, "/opt/upper");
+    println!("{}: executed", IMAGE_DELEGATED_NAMES[7]);
+    passed += 1;
+
+    // Once the tree is published no blob stays: staging is empty and the tree of the manifest
+    // digest is the one in the store, read on the host.
+    let hex = digest.trim_start_matches("sha256:").to_owned();
+    assert!(names_in(&store.join("staging")).is_empty(), "staging");
+    assert_eq!(names_in(&store.join("trees")), vec![hex.clone()]);
+    let tree = store.join("trees").join(&hex);
+    assert_eq!(names_in(&tree.join("opt")), vec!["upper".to_owned()]);
+    assert!(!tree.join("etc/removed").exists() && !tree.join("etc/.wh.removed").exists());
+    println!("{}: executed", IMAGE_DELEGATED_NAMES[8]);
+    passed += 1;
+
+    // A layer whose bytes are not those of its descriptor: the complete names the blob and the
+    // digest observed, and nothing is left.
+    let layer = ImageTar::default()
+        .file("named", 0o644, b"the named bytes\n")
+        .tar();
+    let mut tampered = OciImage::new(&[(OCI_TAR, layer.clone())]);
+    let named = image_digest(&layer);
+    let mut other = layer;
+    let last = other.len() - 1;
+    other[last] ^= 1;
+    let observed = image_digest(&other);
+    for blob in &mut tampered.blobs {
+        if blob.0 == named {
+            blob.1.clone_from(&other);
+        }
+    }
+    let mismatch_digest = tampered.digest();
+    let answer = upload_oci(
+        daemon,
+        &tampered.manifest,
+        &tampered.blobs,
+        tampered.size(),
+        "MISMATCH",
+    )
+    .await;
+    assert_eq!(
+        answer.1["error"]["message"],
+        format!(
+            "The digest of the blob {named} is {observed}, not the digest its descriptor names; \
+             the image and its bytes were removed."
+        ),
+        "{}",
+        answer.1
+    );
+    expect_oci_refused(
+        daemon,
+        store,
+        &answer,
+        "image.digest-mismatch",
+        &mismatch_digest,
+    )
+    .await;
+    println!("{}: executed", IMAGE_DELEGATED_NAMES[9]);
+    passed += 1;
+
+    // An image index: the caller selects the platform.
+    let index = serde_json::to_vec(&json!({
+        "schemaVersion": 2,
+        "mediaType": OCI_INDEX,
+        "manifests": [{ "mediaType": OCI_MANIFEST, "digest": digest, "size": image.manifest.len() }],
+    }))
+    .expect("the index");
+    let answer = upload_oci(daemon, &index, &[], index.len(), "INDEX").await;
+    expect_oci_refused(
+        daemon,
+        store,
+        &answer,
+        "image.index-unserved",
+        &image_digest(&index),
+    )
+    .await;
+    println!("{}: executed", IMAGE_DELEGATED_NAMES[10]);
+    passed += 1;
+
+    // A layer of media type tar+zstd, refused by name before any layer is read.
+    let zstd = OciImage::new(&[(OCI_TAR_ZSTD, b"not read".to_vec())]);
+    let answer = upload_oci(daemon, &zstd.manifest, &zstd.blobs, zstd.size(), "ZSTD").await;
+    expect_oci_refused(
+        daemon,
+        store,
+        &answer,
+        "image.layer-media-type-unserved",
+        &zstd.digest(),
+    )
+    .await;
+    println!("{}: executed", IMAGE_DELEGATED_NAMES[11]);
+    passed += 1;
+
+    // A layer holding `../escape`: refused naming the entry, and no `escape` beside or above the
+    // store.
+    let escaping = OciImage::new(&[(
+        OCI_TAR,
+        ImageTar::default()
+            .file("../escape", 0o644, b"outside\n")
+            .tar(),
+    )]);
+    let answer = upload_oci(
+        daemon,
+        &escaping.manifest,
+        &escaping.blobs,
+        escaping.size(),
+        "ESCAPE",
+    )
+    .await;
+    assert!(
+        text(&answer.1["error"]["message"]).contains("../escape"),
+        "{}",
+        answer.1
+    );
+    expect_oci_refused(
+        daemon,
+        store,
+        &answer,
+        "image.entry-refused",
+        &escaping.digest(),
+    )
+    .await;
+    assert!(
+        !store.join("escape").exists()
+            && !store.parent().expect("a parent").join("escape").exists()
+    );
+    println!("{}: executed", IMAGE_DELEGATED_NAMES[12]);
+    passed += 1;
+
+    // 129 layers, sent with one layer blob whose bytes are not its descriptor's: the count is
+    // refused before any layer blob is compared, so the answer is not a digest mismatch.
+    let sent = b"one layer of the 129".to_vec();
+    let descriptors: Vec<Value> = (0..129_u32)
+        .map(|layer| {
+            json!({
+                "mediaType": OCI_TAR,
+                "digest": image_digest(&layer.to_be_bytes()),
+                "size": sent.len(),
+            })
+        })
+        .collect();
+    let many = serde_json::to_vec(&json!({
+        "schemaVersion": 2,
+        "mediaType": OCI_MANIFEST,
+        "config": { "mediaType": OCI_CONFIG, "digest": PROBE_IMAGE_DIGEST, "size": 2 },
+        "layers": descriptors,
+    }))
+    .expect("the manifest");
+    let blobs = [(image_digest(&0_u32.to_be_bytes()), sent)];
+    let size = many.len() + blobs[0].1.len();
+    let answer = upload_oci(daemon, &many, &blobs, size, "EXCEEDED").await;
+    expect_oci_refused(
+        daemon,
+        store,
+        &answer,
+        "image.layers-exceeded",
+        &image_digest(&many),
+    )
+    .await;
+    println!("{}: executed", IMAGE_DELEGATED_NAMES[13]);
+    passed += 1;
+
+    // Twenty one-file layers, 22 blobs, upload and read available while the subject holds one
+    // more receiving record: the blobs are not records.
+    let pending = image_digest(b"a receiving record beside the layers");
+    create_image(daemon, &pending, 1024, "01JOCICREATEPENDING").await;
+    let layers: Vec<(&str, Vec<u8>)> = (0..20)
+        .map(|layer| {
+            (
+                OCI_TAR,
+                ImageTar::default()
+                    .file(&format!("layer-{layer:02}"), 0o644, b"one file\n")
+                    .tar(),
+            )
+        })
+        .collect();
+    let twenty = OciImage::new(&layers);
+    assert_eq!(twenty.blobs.len() + 1, 22);
+    let (status, completed) = upload_oci(
+        daemon,
+        &twenty.manifest,
+        &twenty.blobs,
+        twenty.size(),
+        "TWENTY",
+    )
+    .await;
+    assert_eq!(status, 200, "{completed}");
+    let (status, read) = daemon
+        .call(
+            "GET",
+            &format!("/v1/images/{}", twenty.digest()),
+            "req_oci_twenty_get",
+            None,
+        )
+        .await;
+    assert_eq!(
+        (status, &read["result"]["state"]),
+        (200, &json!("available")),
+        "{read}"
+    );
+    let (status, dropped) = delete_image(daemon, &pending, "01JOCIDELETEPENDING").await;
+    assert_eq!(status, 200, "{dropped}");
+    println!("{}: executed", IMAGE_DELEGATED_NAMES[14]);
+    passed += 1;
     passed
 }
 
@@ -10217,8 +10618,8 @@ async fn runtime_clean_room_runs_on_images() {
 // ---------------------------------------------------------------------------------------------
 
 /// The predecessor printed its case count; the port asserts it, so a case cannot vanish quietly.
-const PORTABLE_CASES: usize = 160;
-const DELEGATED_CASES: usize = 244;
+const PORTABLE_CASES: usize = 161;
+const DELEGATED_CASES: usize = 252;
 
 /// The cases one test function of a lane executes.
 ///
@@ -10269,13 +10670,15 @@ const LOCAL_ENDPOINT_CASES: LaneCases = LaneCases {
     portable: 3,
     delegated: 9,
 };
-/// [`runtime_clean_room_runs_on_images`]: the absent fact, the lexical digest and the two unserved
-/// refusals on the portable lane, and on the delegated lane the fact, the chunked upload, a run on
-/// the image, the digest mismatch, the chunk out of order, the delete while held and the archive
-/// with a `..` component (ADR 0055).
+/// [`runtime_clean_room_runs_on_images`]: the absent fact, the lexical digest and the three unserved
+/// refusals (an archive, an OCI image, a start) on the portable lane, and on the delegated lane the
+/// fact, the chunked upload, a run on the image, the digest mismatch, the chunk out of order, the
+/// delete while held and the archive with a `..` component (ADR 0055), then the eight OCI cases of
+/// ADR 0059: two layers and their whiteouts, no blob after publish, a layer digest mismatch, an
+/// index, a zstd layer, a `..` component, 129 layers and twenty.
 const IMAGE_CASES: LaneCases = LaneCases {
-    portable: 4,
-    delegated: 7,
+    portable: 5,
+    delegated: 15,
 };
 
 // The parts are the whole lane: this file does not compile when their counts and a lane's

@@ -167,6 +167,89 @@ pub(crate) fn gzip(bytes: &[u8]) -> Vec<u8> {
     encoder.finish().expect("in memory")
 }
 
+/// The media type of a gzip-compressed OCI layer.
+pub(crate) const GZIP_LAYER: &str = "application/vnd.oci.image.layer.v1.tar+gzip";
+/// The media type of an uncompressed OCI layer.
+pub(crate) const TAR_LAYER: &str = "application/vnd.oci.image.layer.v1.tar";
+
+/// An OCI image built in memory: its manifest names its config and its layers, each by the
+/// sha256 and size of its bytes.
+pub(crate) struct OciImage {
+    pub manifest: Vec<u8>,
+    pub config: Vec<u8>,
+    /// Each layer's media type and bytes, in manifest order.
+    pub layers: Vec<(String, Vec<u8>)>,
+}
+
+impl OciImage {
+    /// An image of `layers`, each a media type and its bytes, and a config of one numeric user.
+    pub(crate) fn new(layers: Vec<(&str, Vec<u8>)>) -> Self {
+        let config = br#"{"architecture":"amd64","os":"linux","config":{"User":"0"}}"#.to_vec();
+        let layers: Vec<(String, Vec<u8>)> = layers
+            .into_iter()
+            .map(|(media_type, bytes)| (media_type.to_owned(), bytes))
+            .collect();
+        let manifest = manifest(&config, &layers);
+        Self {
+            manifest,
+            config,
+            layers,
+        }
+    }
+
+    /// The image's name: the digest of its manifest.
+    pub(crate) fn digest(&self) -> String {
+        digest(&self.manifest)
+    }
+
+    /// The blobs a client sends beside the manifest, each once: the config, then the layers.
+    pub(crate) fn blobs(&self) -> Vec<(String, Vec<u8>)> {
+        let mut blobs: Vec<(String, Vec<u8>)> = Vec::new();
+        for bytes in std::iter::once(&self.config).chain(self.layers.iter().map(|layer| &layer.1)) {
+            let name = digest(bytes);
+            if !blobs.iter().any(|(seen, _)| *seen == name) {
+                blobs.push((name, bytes.clone()));
+            }
+        }
+        blobs
+    }
+
+    /// The bytes of the manifest and every blob, summed: the create's `size_bytes`.
+    pub(crate) fn size(&self) -> u64 {
+        self.manifest.len() as u64
+            + self
+                .blobs()
+                .iter()
+                .map(|(_, bytes)| bytes.len() as u64)
+                .sum::<u64>()
+    }
+}
+
+/// An OCI image manifest naming `config` and `layers` by digest and size.
+pub(crate) fn manifest(config: &[u8], layers: &[(String, Vec<u8>)]) -> Vec<u8> {
+    let layers: Vec<serde_json::Value> = layers
+        .iter()
+        .map(|(media_type, bytes)| {
+            serde_json::json!({
+                "mediaType": media_type,
+                "digest": digest(bytes),
+                "size": bytes.len(),
+            })
+        })
+        .collect();
+    serde_json::to_vec(&serde_json::json!({
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.oci.image.manifest.v1+json",
+        "config": {
+            "mediaType": "application/vnd.oci.image.config.v1+json",
+            "digest": digest(config),
+            "size": config.len(),
+        },
+        "layers": layers,
+    }))
+    .expect("in memory")
+}
+
 pub(crate) fn digest(bytes: &[u8]) -> String {
     format!("sha256:{}", hex::encode(Sha256::digest(bytes)))
 }

@@ -439,8 +439,8 @@ fn build_probe_tree(directory: &Path, program: &[u8]) -> std::io::Result<std::pa
 
 /// The argv of the probe's throwaway sandbox around `view`: the floor's namespaces, the view in
 /// place of the system binds, the fixed mounts, `bound` over `/etc/hosts` beneath the tree's
-/// `/etc`, and the tree's program through its top-level link.
-fn probe_command(bubblewrap: &Path, view: &ImageView, bound: &Path) -> Command {
+/// `/etc` where `bound` names a file, and the tree's program through its top-level link.
+pub(super) fn probe_command(bubblewrap: &Path, view: &ImageView, bound: Option<&Path>) -> Command {
     let mut command = Command::new(bubblewrap);
     command
         .env_clear()
@@ -455,17 +455,14 @@ fn probe_command(bubblewrap: &Path, view: &ImageView, bound: &Path) -> Command {
             "--clearenv",
         ])
         .args(view.args())
-        .args([
-            "--proc",
-            "/proc",
-            "--dev",
-            "/dev",
-            "--tmpfs",
-            "/tmp",
-            "--ro-bind",
-        ])
-        .arg(bound)
-        .arg(substrate_wire::APERTURE_HOSTS_PATH)
+        .args(["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"]);
+    if let Some(bound) = bound {
+        command
+            .arg("--ro-bind")
+            .arg(bound)
+            .arg(substrate_wire::APERTURE_HOSTS_PATH);
+    }
+    command
         .args(["--chdir", "/", "--", "/sbin/probe"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -502,7 +499,8 @@ pub(crate) fn mechanism_is_provable(bubblewrap: &Path) -> bool {
         return false;
     };
     let descriptors = view.raw_fds();
-    let mut command = probe_command(bubblewrap, &view, &directory.path().join("bound-hosts"));
+    let bound = directory.path().join("bound-hosts");
+    let mut command = probe_command(bubblewrap, &view, Some(&bound));
     // SAFETY: `pre_exec` runs after the fork and calls only async-signal-safe `fcntl`; the vector
     // is built before the fork and only read after it.
     unsafe {
@@ -526,5 +524,5 @@ pub(crate) fn probe_command_for_tests(
     view: &ImageView,
     bound: &Path,
 ) -> Command {
-    probe_command(bubblewrap, view, bound)
+    probe_command(bubblewrap, view, Some(bound))
 }

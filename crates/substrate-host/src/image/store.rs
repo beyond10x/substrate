@@ -34,8 +34,9 @@ use sha2::{Digest as _, Sha256};
 use substrate_guarded::fs::openat2_beneath;
 use ulid::Ulid;
 
-use super::unpack::{directory_mode, unpack};
-use super::{ImageBound, ImageError, ImageLimits, MAX_IMAGE_ENTRIES, digest_hex};
+use super::oci;
+use super::unpack::{Unpacked, Unpacker, directory_mode, unpack};
+use super::{ImageBound, ImageError, ImageKind, ImageLimits, MAX_IMAGE_ENTRIES, digest_hex};
 use crate::rename::rename_noreplace_at;
 
 const DIRECTORY_FLAGS: i32 =
@@ -96,12 +97,32 @@ pub struct ImageTree {
 
 /// One upload: bytes appended into `staging/<ulid>/archive` while their digest is computed.
 /// Dropped without [`ImageUpload::complete`], it removes its staging directory.
+///
+/// An upload of an OCI image (ADR 0059 decision 3) stages its manifest as `archive` and every
+/// other blob as `staging/<ulid>/<hex>`, each with its own digest and count, at most
+/// [`substrate_wire::MAX_IMAGE_BLOBS`] blobs; an archive's upload takes one blob, its own.
 pub struct ImageUpload {
     store: ImageStore,
     name: CString,
     /// `.unpack-<ulid>`, the name of the tree being unpacked in `trees/`.
     unpack_name: CString,
+    kind: ImageKind,
+    /// `staging/<ulid>`, which holds every blob of the upload.
+    directory: OwnedFd,
+    /// The upload's own blob: the archive, or the manifest.
     archive: File,
+    hasher: Sha256,
+    /// The bytes of the own blob received.
+    own: u64,
+    /// The other blobs of an OCI upload, in the order their first chunk came.
+    blobs: Vec<StagedBlob>,
+    /// The bytes of every blob received.
+    received: u64,
+}
+
+/// A blob of an OCI upload other than its manifest: `staging/<ulid>/<hex>`.
+struct StagedBlob {
+    hex: String,
     hasher: Sha256,
     received: u64,
 }
@@ -200,12 +221,22 @@ impl ImageStore {
         self.inner.limits
     }
 
-    /// Starts an upload in a fresh staging directory.
+    /// Starts the upload of an archive in a fresh staging directory.
     ///
     /// # Errors
     ///
     /// [`ImageError::Io`] when the staging directory or its archive file cannot be created.
     pub fn upload(&self) -> Result<ImageUpload, ImageError> {
+        self.upload_kind(ImageKind::Archive)
+    }
+
+    /// Starts an upload of `kind` in a fresh staging directory: an archive, or the blobs of an
+    /// OCI image (ADR 0059 decision 3).
+    ///
+    /// # Errors
+    ///
+    /// [`ImageError::Io`] when the staging directory or its first file cannot be created.
+    pub fn upload_kind(&self, kind: ImageKind) -> Result<ImageUpload, ImageError> {
         let name = fresh_name();
         let staging = self.inner.staging.as_fd();
         nix::sys::stat::mkdirat(staging, name.as_c_str(), Mode::from_bits_truncate(0o700))
@@ -218,15 +249,19 @@ impl ImageStore {
                 libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
                 0o600,
             )?;
-            Ok::<_, std::io::Error>(File::from(archive))
+            Ok::<_, std::io::Error>((directory, File::from(archive)))
         })();
         match created {
-            Ok(archive) => Ok(ImageUpload {
+            Ok((directory, archive)) => Ok(ImageUpload {
                 store: self.clone(),
                 unpack_name: unpack_name(&name),
                 name,
+                kind,
+                directory,
                 archive,
                 hasher: Sha256::new(),
+                own: 0,
+                blobs: Vec::new(),
                 received: 0,
             }),
             Err(error) => {
@@ -473,6 +508,85 @@ impl ImageUpload {
     /// [`ImageError::ArchiveLimit`] naming [`ImageBound::ArchiveBytes`] past the store's bound,
     /// which ends the upload; [`ImageError::Io`] for a failed write.
     pub fn append(&mut self, bytes: &[u8]) -> Result<u64, ImageError> {
+        let offset = self.own;
+        self.append_blob(None, offset, bytes)
+    }
+
+    /// Appends `bytes` at `offset` to the blob `blob` and answers the bytes of every blob
+    /// received. `None` is the upload's own blob: the archive, or the manifest; `Some` names
+    /// another blob of an OCI image by its digest, whose first chunk opens it.
+    ///
+    /// # Errors
+    ///
+    /// Each before any byte is staged: [`ImageError::DigestInvalid`] for a malformed `blob`;
+    /// [`ImageError::LayersExceeded`] for a chunk that opens a blob past the upload's count, one
+    /// for an archive and [`substrate_wire::MAX_IMAGE_BLOBS`] for an OCI image;
+    /// [`ImageError::ChunkOutOfOrder`] where `offset` is not the bytes of the blob received. Then
+    /// [`ImageError::ArchiveLimit`] naming [`ImageBound::ArchiveBytes`] past the store's bound for
+    /// every blob summed, and [`ImageError::Io`] for a failed write, after which the staged bytes
+    /// no longer hold what the digests cover.
+    pub fn append_blob(
+        &mut self,
+        blob: Option<&str>,
+        offset: u64,
+        bytes: &[u8],
+    ) -> Result<u64, ImageError> {
+        let index = match blob {
+            None => None,
+            Some(blob) => {
+                let hex = digest_hex(blob)?;
+                if let Some(index) = self.blobs.iter().position(|staged| staged.hex == hex) {
+                    Some(index)
+                } else {
+                    let count = 1 + self.blobs.len() as u64;
+                    if count >= self.kind.max_blobs() {
+                        return Err(ImageError::LayersExceeded {
+                            reason: match self.kind {
+                                ImageKind::Archive => {
+                                    "an archive is one blob, its own digest".to_owned()
+                                }
+                                ImageKind::Oci => format!(
+                                    "an OCI image is at most MAX_IMAGE_BLOBS ({}) blobs: its \
+                                         manifest, its config and MAX_IMAGE_LAYERS ({}) layers",
+                                    substrate_wire::MAX_IMAGE_BLOBS,
+                                    substrate_wire::MAX_IMAGE_LAYERS
+                                ),
+                            },
+                        });
+                    }
+                    if offset != 0 {
+                        return Err(ImageError::ChunkOutOfOrder {
+                            offset,
+                            received: 0,
+                        });
+                    }
+                    openat2_beneath(
+                        self.directory.as_fd(),
+                        &hex_name(hex),
+                        libc::O_WRONLY
+                            | libc::O_CREAT
+                            | libc::O_EXCL
+                            | libc::O_NOFOLLOW
+                            | libc::O_CLOEXEC,
+                        0o600,
+                    )
+                    .map_err(|error| ImageError::io("creating a staging blob", error))?;
+                    self.blobs.push(StagedBlob {
+                        hex: hex.to_owned(),
+                        hasher: Sha256::new(),
+                        received: 0,
+                    });
+                    Some(self.blobs.len() - 1)
+                }
+            }
+        };
+        let blob_received = index.map_or(self.own, |index| self.blobs[index].received);
+        if blob_received != offset {
+            return Err(ImageError::ChunkOutOfOrder {
+                offset,
+                received: blob_received,
+            });
+        }
         let received = self.received.saturating_add(bytes.len() as u64);
         let limit = self.store.inner.limits.max_archive_bytes;
         if received > limit {
@@ -481,18 +595,45 @@ impl ImageUpload {
                 limit,
             });
         }
-        self.archive
-            .write_all(bytes)
-            .map_err(|error| ImageError::io("writing the staging archive", error))?;
-        self.hasher.update(bytes);
+        match index {
+            None => {
+                self.archive
+                    .write_all(bytes)
+                    .map_err(|error| ImageError::io("writing the staging archive", error))?;
+                self.hasher.update(bytes);
+                self.own += bytes.len() as u64;
+            }
+            Some(index) => {
+                let staged = &mut self.blobs[index];
+                let mut file = File::from(
+                    openat2_beneath(
+                        self.directory.as_fd(),
+                        &hex_name(&staged.hex),
+                        libc::O_WRONLY | libc::O_APPEND | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                        0,
+                    )
+                    .map_err(|error| ImageError::io("opening a staging blob", error))?,
+                );
+                file.write_all(bytes)
+                    .map_err(|error| ImageError::io("writing a staging blob", error))?;
+                staged.hasher.update(bytes);
+                staged.received += bytes.len() as u64;
+            }
+        }
         self.received = received;
         Ok(received)
     }
 
-    /// The archive bytes received.
+    /// The bytes of every blob received.
     #[must_use]
     pub fn received_bytes(&self) -> u64 {
         self.received
+    }
+
+    /// What this upload receives.
+    #[must_use]
+    pub fn kind(&self) -> ImageKind {
+        self.kind
     }
 
     /// Compares the size and then the digest of the bytes received, before anything is parsed;
@@ -501,12 +642,19 @@ impl ImageUpload {
     /// dropped. The staging directory, and the unpacked tree where it is not published, are
     /// removed on every path.
     ///
+    /// An OCI upload (ADR 0059 decisions 2 to 4) compares the bytes received with `expected_size`
+    /// and its manifest with `expected_digest`, parses the manifest, compares the config and each
+    /// layer with its descriptor, size first, before it is parsed, and applies the layers in
+    /// order into one tree named by the manifest's digest.
+    ///
     /// # Errors
     ///
     /// [`ImageError::DigestInvalid`], [`ImageError::SizeMismatch`] and
     /// [`ImageError::DigestMismatch`] before anything is parsed; [`ImageError::ArchiveInvalid`],
     /// [`ImageError::EntryRefused`] and [`ImageError::ArchiveLimit`] from the unpack;
-    /// [`ImageError::Io`] for a failed write, rename or removal. None of them publishes a tree.
+    /// [`ImageError::IndexUnserved`], [`ImageError::LayersExceeded`] and
+    /// [`ImageError::LayerMediaTypeUnserved`] from an OCI manifest; [`ImageError::Io`] for a
+    /// failed write, rename or removal. None of them publishes a tree.
     pub fn complete(
         self,
         expected_digest: &str,
@@ -527,17 +675,140 @@ impl ImageUpload {
             return Err(ImageError::SizeMismatch {
                 expected: expected_size,
                 received: self.received,
+                blob: None,
             });
         }
         let observed = hex::encode(self.hasher.clone().finalize());
         if observed != expected {
             return Err(ImageError::DigestMismatch {
                 observed: format!("sha256:{observed}"),
+                blob: None,
             });
         }
+        match self.kind {
+            ImageKind::Archive => self.publish(&observed, |tree, limits| {
+                let decoder = flate2::bufread::GzDecoder::new(BufReader::new(self.own_reader()?));
+                let (unpacked, decoder) = unpack(tree, decoder, limits)?;
+                let mut rest = decoder.into_inner();
+                if !rest
+                    .fill_buf()
+                    .map_err(super::tar::stream_error)?
+                    .is_empty()
+                {
+                    return Err(ImageError::invalid("bytes follow the gzip stream"));
+                }
+                Ok(unpacked)
+            }),
+            ImageKind::Oci => {
+                let manifest = read_bounded(
+                    self.own_reader()?,
+                    self.own,
+                    oci::MAX_MANIFEST_BYTES,
+                    "the manifest",
+                )?;
+                let manifest = oci::parse_manifest(&manifest)?;
+                for descriptor in std::iter::once(&manifest.config)
+                    .chain(manifest.layers.iter().map(|layer| &layer.descriptor))
+                {
+                    self.check_blob(descriptor)?;
+                }
+                let config = read_bounded(
+                    self.blob_reader(&manifest.config.hex)?,
+                    manifest.config.size,
+                    oci::MAX_CONFIG_BYTES,
+                    "the config",
+                )?;
+                oci::check_config(&config)?;
+                self.publish(&observed, |tree, limits| {
+                    let mut unpacker = Unpacker::new(tree, limits, true);
+                    for layer in &manifest.layers {
+                        let blob = BufReader::new(self.blob_reader(&layer.descriptor.hex)?);
+                        if layer.gzip {
+                            let decoder = unpacker.apply(flate2::bufread::GzDecoder::new(blob))?;
+                            let mut rest = decoder.into_inner();
+                            if !rest
+                                .fill_buf()
+                                .map_err(super::tar::stream_error)?
+                                .is_empty()
+                            {
+                                return Err(ImageError::invalid(format!(
+                                    "bytes follow the gzip stream of the layer {}",
+                                    layer.descriptor.digest
+                                )));
+                            }
+                        } else {
+                            unpacker.apply(blob)?;
+                        }
+                    }
+                    unpacker.finish()
+                })
+            }
+        }
+    }
+
+    /// The staged blob a descriptor names holds its size and then its digest; a blob never sent
+    /// has 0 bytes.
+    fn check_blob(&self, descriptor: &oci::Descriptor) -> Result<(), ImageError> {
+        let staged = self
+            .blobs
+            .iter()
+            .find(|staged| staged.hex == descriptor.hex);
+        let received = staged.map_or(0, |staged| staged.received);
+        if received != descriptor.size {
+            return Err(ImageError::SizeMismatch {
+                expected: descriptor.size,
+                received,
+                blob: Some(descriptor.digest.clone()),
+            });
+        }
+        let observed = staged.map_or_else(
+            || hex::encode(Sha256::digest([])),
+            |staged| hex::encode(staged.hasher.clone().finalize()),
+        );
+        if observed != descriptor.hex {
+            return Err(ImageError::DigestMismatch {
+                observed: format!("sha256:{observed}"),
+                blob: Some(descriptor.digest.clone()),
+            });
+        }
+        Ok(())
+    }
+
+    /// The own blob, read from its start.
+    fn own_reader(&self) -> Result<File, ImageError> {
+        let mut archive = self
+            .archive
+            .try_clone()
+            .map_err(|error| ImageError::io("reading the staging archive", error))?;
+        archive
+            .seek(SeekFrom::Start(0))
+            .map_err(|error| ImageError::io("reading the staging archive", error))?;
+        Ok(archive)
+    }
+
+    /// The staged blob `hex`, read from its start.
+    fn blob_reader(&self, hex: &str) -> Result<File, ImageError> {
+        openat2_beneath(
+            self.directory.as_fd(),
+            &hex_name(hex),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0,
+        )
+        .map(File::from)
+        .map_err(|error| ImageError::io("reading a staging blob", error))
+    }
+
+    /// Unpacks by `fill` into `trees/.unpack-<ulid>`, gives the tree its final modes and
+    /// publishes it as `trees/<observed>`, read-only; a tree of `observed` already published is
+    /// reused.
+    fn publish(
+        &self,
+        observed: &str,
+        fill: impl FnOnce(BorrowedFd<'_>, ImageLimits) -> Result<Unpacked, ImageError>,
+    ) -> Result<ImageTree, ImageError> {
         let digest = format!("sha256:{observed}");
         let inner = &self.store.inner;
-        if let Some(root) = self.store.open_tree(&observed)? {
+        if let Some(root) = self.store.open_tree(observed)? {
             return Ok(ImageTree {
                 digest,
                 archive_bytes: self.received,
@@ -557,24 +828,7 @@ impl ImageUpload {
         .map_err(|errno| ImageError::io("creating a staging tree", errno.into()))?;
         let tree = openat2_beneath(trees, &self.unpack_name, DIRECTORY_FLAGS, 0)
             .map_err(|error| ImageError::io("opening a staging tree", error))?;
-
-        let mut archive = self
-            .archive
-            .try_clone()
-            .map_err(|error| ImageError::io("reading the staging archive", error))?;
-        archive
-            .seek(SeekFrom::Start(0))
-            .map_err(|error| ImageError::io("reading the staging archive", error))?;
-        let decoder = flate2::bufread::GzDecoder::new(BufReader::new(archive));
-        let (unpacked, decoder) = unpack(tree.as_fd(), decoder, inner.limits)?;
-        let mut rest = decoder.into_inner();
-        if !rest
-            .fill_buf()
-            .map_err(super::tar::stream_error)?
-            .is_empty()
-        {
-            return Err(ImageError::invalid("bytes follow the gzip stream"));
-        }
+        let unpacked = fill(tree.as_fd(), inner.limits)?;
 
         // Every mode, the root's included, is final before the tree is published, and nothing
         // after the rename can fail.
@@ -585,14 +839,14 @@ impl ImageUpload {
             .map_err(|errno| ImageError::io("syncing the staging tree", errno.into()))?;
         let root = openat2_beneath(trees, &self.unpack_name, PATH_FLAGS, 0)
             .map_err(|error| ImageError::io("opening a staging tree", error))?;
-        let published = hex_name(&observed);
+        let published = hex_name(observed);
         match rename_noreplace_at(trees, &self.unpack_name, trees, &published) {
             Ok(()) => {}
             // Another upload of the same bytes published first.
             Err(Errno::EEXIST | Errno::ENOTEMPTY) => {
                 let root = self
                     .store
-                    .open_tree(&observed)?
+                    .open_tree(observed)?
                     .ok_or(ImageError::NotFound)?;
                 return Ok(ImageTree {
                     digest,
@@ -617,6 +871,21 @@ impl ImageUpload {
             root,
         })
     }
+}
+
+/// The `size` bytes of `reader`, refused [`ImageError::ArchiveInvalid`] above `bound`.
+fn read_bounded(reader: File, size: u64, bound: u64, what: &str) -> Result<Vec<u8>, ImageError> {
+    if size > bound {
+        return Err(ImageError::invalid(format!(
+            "{what} is {size} bytes, more than the {bound} it may be"
+        )));
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(size).unwrap_or(0));
+    reader
+        .take(bound)
+        .read_to_end(&mut bytes)
+        .map_err(|error| ImageError::io("reading a staging blob", error))?;
+    Ok(bytes)
 }
 
 impl Drop for ImageUpload {
@@ -779,6 +1048,13 @@ impl Drop for DirectoryStream {
 /// [`MAX_REMOVAL_ITEMS`] objects are taken; past that the removal stops, and a later open of the
 /// store finishes it.
 fn remove_entry(parent: BorrowedFd<'_>, name: &CStr) -> Result<(), ImageError> {
+    remove_unsynced(parent, name)?;
+    sync(parent)
+}
+
+/// [`remove_entry`] without the sync of `parent`: an unpack removes what a layer below left in a
+/// tree the store syncs whole before it publishes it.
+pub(super) fn remove_unsynced(parent: BorrowedFd<'_>, name: &CStr) -> Result<(), ImageError> {
     let failed = |errno: Errno| ImageError::io("removing a tree", errno.into());
     let stat = match nix::sys::stat::fstatat(parent, name, AtFlags::AT_SYMLINK_NOFOLLOW) {
         Ok(stat) => stat,
@@ -843,7 +1119,7 @@ fn remove_entry(parent: BorrowedFd<'_>, name: &CStr) -> Result<(), ImageError> {
     }
     drop(root);
     nix::unistd::unlinkat(parent, name, UnlinkatFlags::RemoveDir).map_err(failed)?;
-    sync(parent)
+    Ok(())
 }
 
 /// Gives the directory `name` of `parent` its owner's read, write and search bits. The caller

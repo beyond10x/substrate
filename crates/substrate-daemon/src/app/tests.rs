@@ -2111,7 +2111,7 @@ mod images_security_review;
 /// hold an answer the daemon gives before dispatch. This file is the test composition root, so
 /// it is the one place such a driver is written (`tests/driver_port.rs`).
 mod snapshot_driver {
-    use std::collections::{BTreeSet, HashMap};
+    use std::collections::{BTreeMap, BTreeSet, HashMap};
     use std::sync::Arc;
 
     use parking_lot::Mutex;
@@ -2136,6 +2136,9 @@ mod snapshot_driver {
     #[derive(Default)]
     pub(in crate::app::tests) struct ImageMemory {
         pub(in crate::app::tests) uploads: Mutex<HashMap<String, Vec<u8>>>,
+        /// Each upload's kind and its blobs other than its own, by digest.
+        pub(in crate::app::tests) kinds: Mutex<HashMap<String, substrate_wire::ImageKind>>,
+        pub(in crate::app::tests) blobs: Mutex<HashMap<String, BTreeMap<String, Vec<u8>>>>,
         pub(in crate::app::tests) trees: Mutex<BTreeSet<String>>,
         pub(in crate::app::tests) held: Mutex<BTreeSet<String>>,
         pub(in crate::app::tests) running: Mutex<BTreeSet<String>>,
@@ -2193,36 +2196,75 @@ mod snapshot_driver {
             self.0.clone()
         }
 
-        async fn image_upload_begin(&self, upload: &str) -> Result<(), DriverError> {
-            memory_of(self)?
-                .uploads
+        async fn image_upload_begin(
+            &self,
+            upload: &str,
+            kind: substrate_wire::ImageKind,
+        ) -> Result<(), DriverError> {
+            let memory = memory_of(self)?;
+            if kind == substrate_wire::ImageKind::Oci && self.0.facts.image_oci != Some(true) {
+                return Err(DriverError::unserved(
+                    substrate_wire::IMAGE_OCI_UNSERVED,
+                    "no image.oci fact",
+                    "kind",
+                ));
+            }
+            memory.uploads.lock().insert(upload.to_owned(), Vec::new());
+            memory.kinds.lock().insert(upload.to_owned(), kind);
+            memory
+                .blobs
                 .lock()
-                .insert(upload.to_owned(), Vec::new());
+                .insert(upload.to_owned(), BTreeMap::new());
             Ok(())
         }
 
         async fn image_upload_append(
             &self,
             upload: &str,
+            blob: Option<&str>,
             offset: u64,
             bytes: &[u8],
         ) -> Result<u64, DriverError> {
             let memory = memory_of(self)?;
             let mut uploads = memory.uploads.lock();
-            let received = uploads.get_mut(upload).ok_or_else(|| {
-                DriverError::failed("image.store-failed", "no upload of this key")
-            })?;
-            if received.len() as u64 != offset {
-                return Err(DriverError {
-                    class: DriverErrorClass::Conflict,
-                    code: substrate_wire::IMAGE_CHUNK_OUT_OF_ORDER,
-                    message: "out of order".to_owned(),
-                    address: Some("offset".to_owned()),
-                    retriable: false,
-                });
+            let mut blobs = memory.blobs.lock();
+            let (Some(own), Some(staged)) = (uploads.get_mut(upload), blobs.get_mut(upload)) else {
+                return Err(DriverError::failed(
+                    "image.store-failed",
+                    "no upload of this key",
+                ));
+            };
+            let kind = memory.kinds.lock().get(upload).copied().unwrap_or_default();
+            let out_of_order = || DriverError {
+                class: DriverErrorClass::Conflict,
+                code: substrate_wire::IMAGE_CHUNK_OUT_OF_ORDER,
+                message: "out of order".to_owned(),
+                address: Some("offset".to_owned()),
+                retriable: false,
+            };
+            match blob {
+                None => {
+                    if own.len() as u64 != offset {
+                        return Err(out_of_order());
+                    }
+                    own.extend_from_slice(bytes);
+                }
+                Some(blob) => {
+                    if !staged.contains_key(blob) && 1 + staged.len() as u64 >= kind.max_blobs() {
+                        return Err(DriverError::refused(
+                            substrate_wire::IMAGE_LAYERS_EXCEEDED,
+                            "past the record's blobs",
+                            "blob",
+                        ));
+                    }
+                    let bytes_of = staged.entry(blob.to_owned()).or_default();
+                    if bytes_of.len() as u64 != offset {
+                        return Err(out_of_order());
+                    }
+                    bytes_of.extend_from_slice(bytes);
+                }
             }
-            received.extend_from_slice(bytes);
-            Ok(received.len() as u64)
+            Ok(own.len() as u64 + staged.values().map(|bytes| bytes.len() as u64).sum::<u64>())
         }
 
         async fn image_upload_complete(
@@ -2234,20 +2276,62 @@ mod snapshot_driver {
             use sha2::Digest as _;
             let memory = memory_of(self)?;
             let bytes = memory.uploads.lock().remove(upload).unwrap_or_default();
-            if bytes.len() as u64 != size_bytes {
+            let blobs = memory.blobs.lock().remove(upload).unwrap_or_default();
+            let kind = memory.kinds.lock().remove(upload).unwrap_or_default();
+            let total =
+                bytes.len() as u64 + blobs.values().map(|bytes| bytes.len() as u64).sum::<u64>();
+            if total != size_bytes {
                 return Err(DriverError::refused(
                     substrate_wire::IMAGE_SIZE_MISMATCH,
                     "size",
                     "size_bytes",
                 ));
             }
-            let observed = format!("sha256:{}", hex::encode(sha2::Sha256::digest(&bytes)));
+            let sha256 =
+                |bytes: &[u8]| format!("sha256:{}", hex::encode(sha2::Sha256::digest(bytes)));
+            let observed = sha256(&bytes);
             if observed != digest {
                 return Err(DriverError::refused(
                     substrate_wire::IMAGE_DIGEST_MISMATCH,
                     substrate_wire::image_digest_mismatch_message(&observed),
                     "digest",
                 ));
+            }
+            if kind == substrate_wire::ImageKind::Oci {
+                // The descriptors of the manifest, each held to its staged blob as the host
+                // driver's store holds it: its size first, then its digest.
+                let manifest: serde_json::Value =
+                    serde_json::from_slice(&bytes).unwrap_or_default();
+                let descriptors = std::iter::once(&manifest["config"]).chain(
+                    manifest["layers"]
+                        .as_array()
+                        .map(Vec::as_slice)
+                        .unwrap_or_default(),
+                );
+                for descriptor in descriptors {
+                    let named = descriptor["digest"].as_str().unwrap_or_default();
+                    let size = descriptor["size"].as_u64().unwrap_or_default();
+                    let staged = blobs.get(named).map(Vec::as_slice).unwrap_or_default();
+                    if staged.len() as u64 != size {
+                        return Err(DriverError::refused(
+                            substrate_wire::IMAGE_SIZE_MISMATCH,
+                            substrate_wire::image_blob_size_mismatch_message(
+                                named,
+                                size,
+                                staged.len() as u64,
+                            ),
+                            "image",
+                        ));
+                    }
+                    let observed = sha256(staged);
+                    if observed != named {
+                        return Err(DriverError::refused(
+                            substrate_wire::IMAGE_DIGEST_MISMATCH,
+                            substrate_wire::image_blob_digest_mismatch_message(named, &observed),
+                            "image",
+                        ));
+                    }
+                }
             }
             let fresh = memory.trees.lock().insert(observed.clone());
             Ok(ImageUnpacked {
@@ -2260,6 +2344,8 @@ mod snapshot_driver {
         fn image_upload_abort(&self, upload: &str) {
             if let Ok(memory) = memory_of(self) {
                 memory.uploads.lock().remove(upload);
+                memory.blobs.lock().remove(upload);
+                memory.kinds.lock().remove(upload);
             }
         }
 

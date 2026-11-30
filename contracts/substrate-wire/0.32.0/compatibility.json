@@ -1,0 +1,23 @@
+{
+  "$schema": "schemas/compatibility.json",
+  "client_visible_changes": [
+    "0.32.0 adds no route and preserves the 51 routes of 0.31.0 (ADR 0059 decisions 2, 3, 4 and 9). It publishes OCI images received as blobs by digest: images.create takes the optional kind, archive (the default, as on 0.31.0) or oci; an oci record is named by the digest of its manifest (an OCI image manifest or a Docker image manifest version 2 schema 2), and its size_bytes is every blob of the image summed. A create, chunk or complete without kind or blob serializes and hashes as on 0.31.0.",
+    "images.chunk takes the optional blob, the sha256 of the config or a layer the manifest names; absent, or the record digest, the chunk is of the manifest. Each blob counts its own offset. An oci record stages at most MAX_IMAGE_BLOBS (130) blobs: its manifest, its config and MAX_IMAGE_LAYERS (128) layers; an archive record is one blob. The complete is unchanged: the total size and the manifest digest are compared before anything is parsed, then each descriptor is compared with its staged blob, its size first (a blob never sent has 0 bytes) and then its digest, and the layers are applied in manifest order into one tree under the unpack rules of 0.31.0 plus the whiteouts of the OCI layer specification (.wh.<name> and .wh..wh..opq, neither stored). Once the tree is published no blob stays.",
+    "The capability snapshot may publish the fact image.oci (true), only where image.archive is and only after a throwaway two-layer OCI image unpacked with its whiteout applied and a run on its tree read a file of it; absent otherwise, never false.",
+    "The refusals, each with a vector: image.oci-unserved (501) at kind for an oci create without the image.oci fact, recorded refused; image.index-unserved (422) for a manifest that is an image index or a manifest list; image.layer-media-type-unserved (422) for a layer that is neither tar nor tar+gzip; image.layers-exceeded (422) for a manifest of more than MAX_IMAGE_LAYERS layers at the complete, and at blob for a chunk that would open one blob more than the record holds, before any byte. A blob of other bytes is image.digest-mismatch (422) and a blob of another size image.size-mismatch (422), each naming the blob at image. A refusal of the complete is the error of the accepted operation, whose state is terminal, and removes the record and every staged blob."
+  ],
+  "contract": "substrate-wire",
+  "development_constraints": [
+    "This development bundle is contract-execution-ready but cannot satisfy a stable dependency.",
+    "Passing the bundle gate proves bundle integrity; it does not claim producer or host-driver conformance.",
+    "No compatibility promise begins before a signed stable release."
+  ],
+  "request_policy": "closed",
+  "response_policy": "closed-route-selected-envelopes",
+  "status": "development",
+  "supported_api_majors": [
+    1,
+    2
+  ],
+  "version": "0.32.0"
+}

@@ -13,8 +13,18 @@
 //! is in: at most [`MAX_IMAGE_DIRECTORY_PATH_BYTES`] bytes of paths, 16 MiB, and a fixed overhead
 //! for each of at most [`MAX_IMAGE_ENTRIES`](super::MAX_IMAGE_ENTRIES) directories, a few MiB more.
 //! An archive whose directories need more paths is `image.archive-limit` naming the bound.
+//!
+//! **Layers.** An OCI image is the layers of its manifest applied in order into one tree (ADR 0059
+//! decision 4), each by [`Unpacker::apply`] under the same rules, the bounds counted for the image
+//! as a whole. Within a layer a path is named once; an entry of a layer replaces what the layers
+//! below left at its path, and a directory over a directory merges into it. A whiteout
+//! `.wh.<name>` removes `<name>` of the layers below, `.wh..wh..opq` empties its directory of
+//! them, and neither is stored. A whiteout removes only what the layers below created, so one
+//! that follows an entry of its own layer that it would remove is refused by name, as is a
+//! whiteout of any other form. A layer also keeps the paths it named and passed through, whose
+//! bytes count against [`MAX_IMAGE_DIRECTORY_PATH_BYTES`] for that layer.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::{CStr, CString, OsStr};
 use std::fs::File;
 use std::io::{Read, Write as _};
@@ -69,7 +79,9 @@ pub(super) fn directory_mode(mode: u32) -> u32 {
 
 #[derive(Debug, Clone, Copy)]
 struct Directory {
-    named: bool,
+    /// The layer that named the directory by an entry of its own; `None` while it was only made
+    /// for the entries beneath it. An archive is layer 0.
+    named_in: Option<u32>,
     mode: u32,
 }
 
@@ -79,16 +91,33 @@ enum Normal {
     Path(Vec<u8>),
 }
 
-struct Unpacker<'a> {
+/// The name of a whiteout that makes its directory opaque.
+const OPAQUE: &[u8] = b".wh..wh..opq";
+/// The prefix of a whiteout's name.
+const WHITEOUT: &[u8] = b".wh.";
+
+/// One tree being unpacked from an archive, or from the layers of an OCI image in order.
+pub(super) struct Unpacker<'a> {
     root: BorrowedFd<'a>,
     limits: ImageLimits,
     entries: u64,
     content_bytes: u64,
-    directories: HashMap<Vec<u8>, Directory>,
+    /// The bytes every layer applied so far inflated to.
+    inflated_bytes: u64,
+    directories: BTreeMap<Vec<u8>, Directory>,
     /// The bytes of every key of `directories`.
     directory_path_bytes: u64,
     root_mode: Option<u32>,
     root_named: bool,
+    /// Whether the input is the layers of an OCI image: an entry replaces what a layer below
+    /// left, and a whiteout removes it.
+    layered: bool,
+    /// The layer being applied.
+    layer: u32,
+    /// Every path the layer being applied named or passed through, for a layered unpack.
+    layer_paths: HashSet<Vec<u8>>,
+    /// The bytes of every path of `layer_paths`.
+    layer_path_bytes: u64,
 }
 
 /// Unpacks the tar `archive` beneath `root`, an empty directory the caller made and removes on
@@ -98,32 +127,71 @@ pub(super) fn unpack<R: Read>(
     archive: R,
     limits: ImageLimits,
 ) -> Result<(Unpacked, R), ImageError> {
-    let mut unpacker = Unpacker {
-        root,
-        limits,
-        entries: 0,
-        content_bytes: 0,
-        directories: HashMap::new(),
-        directory_path_bytes: 0,
-        root_mode: None,
-        root_named: false,
-    };
-    let mut reader = TarReader::new(archive, limits.max_unpacked_bytes);
-    let mut buffer = vec![0_u8; COPY_BUFFER_BYTES];
-    while let Some(entry) = reader.next_entry()? {
-        unpacker.create(&entry, &mut reader, &mut buffer)?;
-    }
-    unpacker.finish_directories()?;
-    let summary = Unpacked {
-        entries: unpacker.entries,
-        content_bytes: unpacker.content_bytes,
-        inflated_bytes: reader.inflated(),
-        root_mode: unpacker.root_mode,
-    };
-    Ok((summary, reader.into_inner()))
+    let mut unpacker = Unpacker::new(root, limits, false);
+    let archive = unpacker.apply(archive)?;
+    Ok((unpacker.finish()?, archive))
 }
 
-impl Unpacker<'_> {
+impl<'a> Unpacker<'a> {
+    /// An unpack beneath `root`, an empty directory the caller made and removes on any error;
+    /// `layered` for the layers of an OCI image.
+    pub(super) fn new(root: BorrowedFd<'a>, limits: ImageLimits, layered: bool) -> Self {
+        Self {
+            root,
+            limits,
+            entries: 0,
+            content_bytes: 0,
+            inflated_bytes: 0,
+            directories: BTreeMap::new(),
+            directory_path_bytes: 0,
+            root_mode: None,
+            root_named: false,
+            layered,
+            layer: 0,
+            layer_paths: HashSet::new(),
+            layer_path_bytes: 0,
+        }
+    }
+
+    /// Applies the tar `layer` over what the unpack holds and gives the stream back after the
+    /// end of the archive. The inflated bytes of every layer count against one bound.
+    pub(super) fn apply<R: Read>(&mut self, layer: R) -> Result<R, ImageError> {
+        let bound = self.limits.max_unpacked_bytes;
+        let image_bound = |error| match error {
+            ImageError::ArchiveLimit {
+                bound: ImageBound::UnpackedBytes,
+                ..
+            } => ImageError::ArchiveLimit {
+                bound: ImageBound::UnpackedBytes,
+                limit: bound,
+            },
+            error => error,
+        };
+        let mut reader = TarReader::new(layer, bound.saturating_sub(self.inflated_bytes));
+        let mut buffer = vec![0_u8; COPY_BUFFER_BYTES];
+        self.root_named = false;
+        self.layer_paths.clear();
+        self.layer_path_bytes = 0;
+        while let Some(entry) = reader.next_entry().map_err(image_bound)? {
+            self.create(&entry, &mut reader, &mut buffer)
+                .map_err(image_bound)?;
+        }
+        self.inflated_bytes = self.inflated_bytes.saturating_add(reader.inflated());
+        self.layer += 1;
+        Ok(reader.into_inner())
+    }
+
+    /// Gives every directory its finished mode and answers what the unpack created.
+    pub(super) fn finish(self) -> Result<Unpacked, ImageError> {
+        self.finish_directories()?;
+        Ok(Unpacked {
+            entries: self.entries,
+            content_bytes: self.content_bytes,
+            inflated_bytes: self.inflated_bytes,
+            root_mode: self.root_mode,
+        })
+    }
+
     fn create<R: Read>(
         &mut self,
         entry: &Entry,
@@ -150,8 +218,14 @@ impl Unpacker<'_> {
             Normal::Path(path) => path,
         };
         let (parent_path, name) = split_last(&path);
+        if self.layered && name.starts_with(WHITEOUT) {
+            return self.whiteout(entry, &path, parent_path, name);
+        }
         let name = CString::new(name).expect("a normalized path holds no NUL");
         let parent = self.open_parent(&entry.path, parent_path)?;
+        if self.layered {
+            self.replace_below(&parent, &path, &name, entry)?;
+        }
         match entry.kind {
             Kind::Regular => self.write_file(&parent, &name, entry, reader, buffer),
             Kind::Directory => self.make_directory(&parent, &path, &name, entry),
@@ -211,7 +285,7 @@ impl Unpacker<'_> {
                         self.remember(
                             parent_path[..end].to_vec(),
                             Directory {
-                                named: false,
+                                named_in: None,
                                 mode: IMPLIED_DIRECTORY_MODE,
                             },
                         )?;
@@ -242,9 +316,143 @@ impl Unpacker<'_> {
                     _ => return Err(ImageError::io("opening a directory", error)),
                 },
             };
+            if self.layered {
+                self.mark(&parent_path[..end])?;
+            }
             end += 1;
         }
         Ok(current)
+    }
+
+    /// Records that the layer being applied named or passed through `path`, within
+    /// [`MAX_IMAGE_DIRECTORY_PATH_BYTES`] of paths per layer.
+    fn mark(&mut self, path: &[u8]) -> Result<(), ImageError> {
+        if self.layer_paths.contains(path) {
+            return Ok(());
+        }
+        self.layer_path_bytes = self.layer_path_bytes.saturating_add(path.len() as u64);
+        if self.layer_path_bytes > MAX_IMAGE_DIRECTORY_PATH_BYTES {
+            return Err(ImageError::ArchiveLimit {
+                bound: ImageBound::DirectoryPathBytes,
+                limit: MAX_IMAGE_DIRECTORY_PATH_BYTES,
+            });
+        }
+        self.layer_paths.insert(path.to_vec());
+        Ok(())
+    }
+
+    /// Before an entry of a layer is created at `path`: a path the layer already named is named
+    /// twice; what a layer below left there goes, unless both are directories, which merge.
+    fn replace_below(
+        &mut self,
+        parent: &OwnedFd,
+        path: &[u8],
+        name: &CStr,
+        entry: &Entry,
+    ) -> Result<(), ImageError> {
+        let merges = entry.kind == Kind::Directory && self.directories.contains_key(path);
+        if !merges {
+            if self.layer_paths.contains(path) {
+                return Err(ImageError::refused(&entry.path, EntryRefusal::Duplicate));
+            }
+            self.remove_below(parent, path, name)?;
+        }
+        self.mark(path)
+    }
+
+    /// Removes what the layers below left at `path`, the entry `name` of `parent`, with
+    /// everything beneath it; nothing where nothing is there.
+    fn remove_below(
+        &mut self,
+        parent: &OwnedFd,
+        path: &[u8],
+        name: &CStr,
+    ) -> Result<(), ImageError> {
+        match nix::sys::stat::fstatat(parent.as_fd(), name, AtFlags::AT_SYMLINK_NOFOLLOW) {
+            Ok(_) => {}
+            Err(Errno::ENOENT) => return Ok(()),
+            Err(errno) => return Err(ImageError::io("observing an entry", errno.into())),
+        }
+        super::store::remove_unsynced(parent.as_fd(), name)?;
+        let mut beneath = path.to_vec();
+        beneath.push(b'/');
+        let mut after = path.to_vec();
+        after.push(b'/' + 1);
+        let gone: Vec<Vec<u8>> = self
+            .directories
+            .range(beneath..after)
+            .map(|(key, _)| key.clone())
+            .chain(self.directories.contains_key(path).then(|| path.to_vec()))
+            .collect();
+        for key in gone {
+            self.directory_path_bytes = self.directory_path_bytes.saturating_sub(key.len() as u64);
+            self.directories.remove(&key);
+        }
+        Ok(())
+    }
+
+    /// A whiteout of a layer at `path`, the entry `name` of `parent_path`: `.wh..wh..opq`
+    /// removes every entry of its directory the layers below left, `.wh.<name>` the entry
+    /// `<name>`. Neither is stored.
+    fn whiteout(
+        &mut self,
+        entry: &Entry,
+        path: &[u8],
+        parent_path: &[u8],
+        name: &[u8],
+    ) -> Result<(), ImageError> {
+        let refused = |refusal| ImageError::refused(&entry.path, refusal);
+        if self.layer_paths.contains(path) {
+            return Err(refused(EntryRefusal::Duplicate));
+        }
+        let parent = self.open_parent(&entry.path, parent_path)?;
+        let prefix = |child: &[u8]| {
+            let mut path = parent_path.to_vec();
+            if !path.is_empty() {
+                path.push(b'/');
+            }
+            path.extend_from_slice(child);
+            path
+        };
+        if name == OPAQUE {
+            let children =
+                super::store::list_names(parent.as_fd(), usize::MAX).map_err(|listing| {
+                    let error = match listing {
+                        super::store::Listing::Failed(error) => error,
+                        super::store::Listing::TooMany => std::io::Error::other("too many entries"),
+                    };
+                    ImageError::io("listing a directory", error)
+                })?;
+            let children: Vec<(Vec<u8>, CString)> = children
+                .into_iter()
+                .map(|child| (prefix(child.as_bytes()), child))
+                .collect();
+            if children
+                .iter()
+                .any(|(child, _)| self.layer_paths.contains(child))
+            {
+                return Err(refused(EntryRefusal::WhiteoutAfterEntry));
+            }
+            for (child, child_name) in children {
+                self.remove_below(&parent, &child, &child_name)?;
+            }
+        } else {
+            let target = &name[WHITEOUT.len()..];
+            if target.is_empty()
+                || target.starts_with(WHITEOUT)
+                || target == b"."
+                || target == b".."
+            {
+                return Err(refused(EntryRefusal::WhiteoutInvalid));
+            }
+            let target_path = prefix(target);
+            if self.layer_paths.contains(&target_path) {
+                return Err(refused(EntryRefusal::WhiteoutAfterEntry));
+            }
+            let target = CString::new(target).expect("a normalized path holds no NUL");
+            self.remove_below(&parent, &target_path, &target)?;
+        }
+        self.mark(path)
     }
 
     fn write_file<R: Read>(
@@ -284,10 +492,10 @@ impl Unpacker<'_> {
         entry: &Entry,
     ) -> Result<(), ImageError> {
         if let Some(directory) = self.directories.get_mut(path) {
-            if directory.named {
+            if directory.named_in == Some(self.layer) {
                 return Err(ImageError::refused(&entry.path, EntryRefusal::Duplicate));
             }
-            directory.named = true;
+            directory.named_in = Some(self.layer);
             directory.mode = entry.mode;
             return Ok(());
         }
@@ -300,7 +508,7 @@ impl Unpacker<'_> {
         self.remember(
             path.to_vec(),
             Directory {
-                named: true,
+                named_in: Some(self.layer),
                 mode: entry.mode,
             },
         )?;
@@ -338,7 +546,7 @@ impl Unpacker<'_> {
     /// Sets each directory's finished mode, deepest first, so a directory still takes its
     /// entries' changes while they are made. The root's mode is the store's to set, after the
     /// tree is published.
-    fn finish_directories(&mut self) -> Result<(), ImageError> {
+    fn finish_directories(&self) -> Result<(), ImageError> {
         let mut directories: Vec<(&Vec<u8>, &Directory)> = self.directories.iter().collect();
         directories.sort_by_key(|(path, _)| std::cmp::Reverse(depth(path)));
         for (path, directory) in directories {
