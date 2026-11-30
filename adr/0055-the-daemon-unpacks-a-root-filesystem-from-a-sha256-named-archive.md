@@ -15,6 +15,11 @@ capability fact, optional start members, events, refusal codes and a successor b
 yet. Bounds are proposals the first slice holds with cases; a figure here moves only through an
 amendment.
 
+Amended by [ADR 0059](0059-the-daemon-unpacks-an-oci-image-by-digest-and-runs-it-rootless-under-the-host-drivers-confinement.md),
+which reverses decision 9 for OCI images, names an image by the digest of its archive bytes or of
+its OCI manifest (decision 1), and gives an OCI run an overlay view with a private top
+(decision 7).
+
 ## Context
 
 The `weft` repository runs a long-lived service from a root filesystem on a workstation with no

@@ -13,6 +13,10 @@ a capability fact, start members, events, refusal codes, store tables and a succ
 code yet. The back-off and bound figures are proposals the slice holds with cases on a test clock; a
 figure moves only through an amendment.
 
+Amended by [ADR 0059](0059-the-daemon-unpacks-an-oci-image-by-digest-and-runs-it-rootless-under-the-host-drivers-confinement.md),
+which lets an OCI image supply the default `argv`, `cwd`, `env`, user and stop signal of the
+spec (decision 2).
+
 ## Context
 
 The `weft` repository needs a long-lived service on a workstation with no container daemon. What the

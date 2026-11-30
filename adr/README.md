@@ -63,3 +63,5 @@ with YAML frontmatter containing `date` and `status`. Draft design questions rem
 | [0056](0056-a-workload-is-a-confined-run-the-daemon-supervises-on-the-host-driver.md) | A workload is a confined run the daemon supervises on the host driver | accepted |
 | [0057](0057-an-inbound-endpoint-is-a-daemon-relay-into-a-no-egress-run.md) | An inbound endpoint is a daemon relay into a no-egress run | accepted |
 | [0058](0058-a-start-carries-a-per-run-secret-value-held-in-memory.md) | A start carries a per-run secret value held in memory | accepted |
+| [0059](0059-the-daemon-unpacks-an-oci-image-by-digest-and-runs-it-rootless-under-the-host-drivers-confinement.md) | The daemon unpacks an OCI image by digest and runs it rootless under the host driver's confinement | accepted |
+| [0060](0060-a-declared-port-of-a-run-is-reachable-only-from-the-runs-its-endpoint-allows.md) | A declared port of a run is reachable only from the runs its endpoint allows | accepted |

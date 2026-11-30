@@ -12,6 +12,10 @@ Decider: the operator, 2026-11-28 11:08 CET, relayed by the operator's session (
 The design comes before code (invariant 8): this record adds a start member, a capability fact,
 refusal codes and a successor bundle, and no code yet.
 
+Amended by [ADR 0059](0059-the-daemon-unpacks-an-oci-image-by-digest-and-runs-it-rootless-under-the-host-drivers-confinement.md),
+which lets an entry of `secret_values` name an absolute `path`: the value is then put there as a
+read-only file, in the memory of the run only (decision 3 and the consequence on paths).
+
 ## Context
 
 Design 01 § 7.7 reads: "No secret values in ordinary JSON, ever. Registries and secret slots are
