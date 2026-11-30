@@ -1,0 +1,12 @@
+{
+  "at": "2026-11-30T13:46:37Z",
+  "actor": "human:operator",
+  "artifact": "architecture-decision-record:a-declared-port-is-reachable-only-from-the-runs-it-allows",
+  "kind": "architecture-decision-record",
+  "revision": 1,
+  "change": {
+    "change": "evidence",
+    "kind": "approval",
+    "source": "the operator, D8 = A, 2026-11-30 (approval-record:operator-accepts-peer-ports-adr-2026-11-30)"
+  }
+}
