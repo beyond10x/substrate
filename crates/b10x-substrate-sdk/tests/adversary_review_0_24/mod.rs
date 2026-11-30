@@ -223,11 +223,22 @@ fn refusal_of<T>(result: Result<T, SdkError>, what: &str) -> Refusal {
     }
 }
 
-/// The refusal without the operation it names, which differs between two attempts.
+/// The refusal without the operation it names, which differs between two attempts, and without
+/// its HTTP status, which a refusal read from the operation ledger does not carry: design 18
+/// retains the class, code, address, retriable fact and operation id. A caller states the status
+/// of both sides apart, with [`statuses`].
 fn without_operation(refusal: &Refusal) -> Refusal {
     let mut refusal = refusal.clone();
     refusal.operation_id = None;
+    refusal.status = None;
     refusal
+}
+
+/// Asserts that `direct` was answered with an HTTP status and that `recovered`, read from the
+/// ledger, names none.
+fn statuses(direct: &Refusal, recovered: &Refusal) {
+    assert!(direct.status.is_some(), "a direct refusal has its status");
+    assert_eq!(recovered.status, None, "the ledger stores no status");
 }
 
 /// Claim A, boundary: `Client::destroy_workspace` destroys a workspace. An id that is not one
@@ -476,6 +487,7 @@ async fn a_lost_git_create_reply_surfaces_the_daemons_own_refusal() {
         "the recovered refusal is the daemon's own; requests: {:?}",
         lines(&requests)
     );
+    statuses(&direct, &recovered);
     assert_eq!(
         recovered.operation_id.as_deref(),
         Some(lost_operation.as_str()),
@@ -733,6 +745,7 @@ async fn a_working_directory_keeps_its_rule_its_last_selection_and_its_refusal()
         "the recovered refusal is the daemon's own; requests: {:?}",
         lines(&requests)
     );
+    statuses(&direct, &recovered);
     assert_eq!(
         recovered.operation_id.as_deref(),
         Some(lost_operation.as_str()),

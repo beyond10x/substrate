@@ -9,6 +9,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
+- The Rust SDK drives the workload routes of `substrate-wire/0.33.0`. `Client::workload(name)`
+  returns a `WorkloadBuilder` that sets every member of the deploy (image digest, `argv`, `cwd`,
+  `env`, `restart`, `limits`, labels and apertures) and an operation id; `get_workload`,
+  `list_workloads`, `stop_workload`, `start_workload`, `delete_workload` and `workload_logs` call
+  the other routes, and `workload_events` reads the `workload.*` events of one workload from a
+  page of the event feed. Every mutation is keyed and replays its stored outcome on a retry.
+  `WorkloadRestart`, `WorkloadState` and `WorkloadExitCause` are `#[non_exhaustive]`;
+  `WorkloadRestart` has the one variant `Never`. `Machine::workload_supervised()` reads the fact.
+  `Refusal` gains `status`, the HTTP status of a refusal the daemon answered (`None` for one read
+  from the operation ledger).
 - Contract bundle `substrate-wire/0.33.0` (ADR 0056, first slice), which the daemon and the Rust
   SDK advertise. It adds seven routes and keeps the 51 routes of `0.32.0`. It publishes workloads:
   a long-lived run of one program from one image, confined exactly as an exec on the host driver

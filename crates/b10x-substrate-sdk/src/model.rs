@@ -85,6 +85,13 @@ impl Machine {
     pub fn image_oci(&self) -> bool {
         self.facts.image_oci == Some(true)
     }
+
+    /// Whether the daemon deploys a workload (ADR 0056 decision 1): the snapshot states the
+    /// `workload.supervised` fact. Where it is false, a deploy is refused `workload.unserved`.
+    #[must_use]
+    pub fn workload_supervised(&self) -> bool {
+        self.facts.workload_supervised == Some(true)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -520,6 +527,10 @@ pub struct Refusal {
     pub retriable: bool,
     pub address: Option<String>,
     pub operation_id: Option<String>,
+    /// The HTTP status the refusal was answered with; `None` for a refusal read from the
+    /// operation ledger, which stores no status.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
 }
 
 impl From<substrate_wire::ErrorDetail> for Refusal {
@@ -531,6 +542,7 @@ impl From<substrate_wire::ErrorDetail> for Refusal {
             retriable: value.retriable,
             address: value.address,
             operation_id: value.operation,
+            status: None,
         }
     }
 }
@@ -862,6 +874,203 @@ impl<'de> Deserialize<'de> for LinkedChildConfig {
             image_store: fields.image_store,
         })
     }
+}
+
+/// The restart policy of a workload (ADR 0056 decision 2). Bundle `0.33.0` serves `Never` alone;
+/// a later bundle adds variants, so a match on it keeps a wildcard arm.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+#[non_exhaustive]
+pub enum WorkloadRestart {
+    /// The run is not started again when it ends.
+    #[default]
+    Never,
+}
+
+impl From<WorkloadRestart> for substrate_wire::WorkloadRestart {
+    fn from(value: WorkloadRestart) -> Self {
+        match value {
+            WorkloadRestart::Never => Self::Never,
+        }
+    }
+}
+
+impl From<substrate_wire::WorkloadRestart> for WorkloadRestart {
+    fn from(value: substrate_wire::WorkloadRestart) -> Self {
+        match value {
+            substrate_wire::WorkloadRestart::Never => Self::Never,
+        }
+    }
+}
+
+/// What the daemon's supervisor saw of a workload (ADR 0056 decision 5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[non_exhaustive]
+pub enum WorkloadState {
+    Starting,
+    Running,
+    Stopping,
+    Stopped,
+    Exited,
+    Failed,
+}
+
+impl From<substrate_wire::WorkloadState> for WorkloadState {
+    fn from(value: substrate_wire::WorkloadState) -> Self {
+        match value {
+            substrate_wire::WorkloadState::Starting => Self::Starting,
+            substrate_wire::WorkloadState::Running => Self::Running,
+            substrate_wire::WorkloadState::Stopping => Self::Stopping,
+            substrate_wire::WorkloadState::Stopped => Self::Stopped,
+            substrate_wire::WorkloadState::Exited => Self::Exited,
+            substrate_wire::WorkloadState::Failed => Self::Failed,
+        }
+    }
+}
+
+/// Why the last run of a workload ended (ADR 0056 decision 4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+#[non_exhaustive]
+pub enum WorkloadExitCause {
+    Exit,
+    Signal,
+    Limit,
+    Stop,
+    DaemonRestart,
+    StartFailed,
+}
+
+impl From<substrate_wire::WorkloadExitCause> for WorkloadExitCause {
+    fn from(value: substrate_wire::WorkloadExitCause) -> Self {
+        match value {
+            substrate_wire::WorkloadExitCause::Exit => Self::Exit,
+            substrate_wire::WorkloadExitCause::Signal => Self::Signal,
+            substrate_wire::WorkloadExitCause::Limit => Self::Limit,
+            substrate_wire::WorkloadExitCause::Stop => Self::Stop,
+            substrate_wire::WorkloadExitCause::DaemonRestart => Self::DaemonRestart,
+            substrate_wire::WorkloadExitCause::StartFailed => Self::StartFailed,
+        }
+    }
+}
+
+/// The last end of a workload's run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct WorkloadExit {
+    pub code: Option<i32>,
+    pub signal: Option<String>,
+    pub at: DateTime<Utc>,
+    pub cause: WorkloadExitCause,
+}
+
+impl From<substrate_wire::WorkloadLastExit> for WorkloadExit {
+    fn from(value: substrate_wire::WorkloadLastExit) -> Self {
+        Self {
+            code: value.code,
+            signal: value.signal,
+            at: value.at,
+            cause: value.cause.into(),
+        }
+    }
+}
+
+/// A workload record (ADR 0056 decision 4): its spec without `env` values, and its status.
+/// `state` is `None` where the daemon cannot answer, never "running".
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct WorkloadObservation {
+    pub id: String,
+    pub name: String,
+    /// The digest of the image every run is bound on.
+    pub image: String,
+    pub argv: Vec<String>,
+    pub cwd: String,
+    /// The names `env` sets; the daemon answers no value.
+    pub env_names: Vec<String>,
+    pub restart: WorkloadRestart,
+    pub limits: substrate_wire::WorkloadLimits,
+    pub labels: BTreeMap<String, String>,
+    pub desired: substrate_wire::WorkloadDesired,
+    pub state: Option<WorkloadState>,
+    pub probed_at: Option<DateTime<Utc>>,
+    pub restarts: u64,
+    pub last_exit: Option<WorkloadExit>,
+    pub applied: Option<substrate_wire::WorkloadApplied>,
+    pub created_at: DateTime<Utc>,
+}
+
+impl From<substrate_wire::Workload> for WorkloadObservation {
+    fn from(value: substrate_wire::Workload) -> Self {
+        Self {
+            id: value.id,
+            name: value.name,
+            image: value.image.digest,
+            argv: value.argv,
+            cwd: value.cwd,
+            env_names: value.env_names,
+            restart: value.restart.into(),
+            limits: value.limits,
+            labels: value.labels,
+            desired: value.desired,
+            state: value.observed.map(|observed| observed.state.into()),
+            probed_at: value.observed.map(|observed| observed.probed_at),
+            restarts: value.restarts,
+            last_exit: value.last_exit.map(Into::into),
+            applied: value.applied,
+            created_at: value.created_at,
+        }
+    }
+}
+
+/// One `workload.*` event of one workload (ADR 0056 decision 9). It carries no `env` and no log
+/// byte.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct WorkloadEvent {
+    pub sequence: u64,
+    pub workload: String,
+    /// `workload.deployed`, `.running`, `.exited`, `.failed`, `.stopping`, `.stopped` or
+    /// `.deleted` in bundle `0.33.0`.
+    pub transition: String,
+    pub observed_at: DateTime<Utc>,
+    pub operation_id: Option<String>,
+    pub state: Option<WorkloadState>,
+    pub restarts: u64,
+    pub last_exit: Option<WorkloadExit>,
+    /// The refusal code of a relaunch that ended `failed`.
+    pub refusal: Option<String>,
+}
+
+impl TryFrom<Event> for WorkloadEvent {
+    type Error = crate::SdkError;
+
+    fn try_from(value: Event) -> Result<Self, Self::Error> {
+        let observation: substrate_wire::WorkloadTransition =
+            serde_json::from_value(value.observation)
+                .map_err(|error| crate::SdkError::Protocol(error.to_string()))?;
+        Ok(Self {
+            sequence: value.sequence,
+            workload: value.resource,
+            transition: value.transition,
+            observed_at: value.observed_at,
+            operation_id: value.operation_id,
+            state: observation.state.map(Into::into),
+            restarts: observation.restarts,
+            last_exit: observation.last_exit.map(Into::into),
+            refusal: observation.refusal,
+        })
+    }
+}
+
+/// The events of one workload on one page of the event feed, and the cursor that follows the
+/// page whether or not it held one of them.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct WorkloadEventPage {
+    pub events: Vec<WorkloadEvent>,
+    pub next_cursor: String,
 }
 
 #[cfg(test)]
