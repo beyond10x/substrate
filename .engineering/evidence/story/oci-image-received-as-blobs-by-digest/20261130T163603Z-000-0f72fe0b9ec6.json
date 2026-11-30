@@ -1,0 +1,12 @@
+{
+  "at": "2026-11-30T16:36:03Z",
+  "actor": "human:operator",
+  "artifact": "story:oci-image-received-as-blobs-by-digest",
+  "kind": "story",
+  "revision": 7,
+  "change": {
+    "change": "evidence",
+    "kind": "approval",
+    "source": "acceptance critics, three rounds: every finding applied (runner lines for host checks and refusals, the OCI create kind and blob member defined, a portable image_oci test, bundle 0.32.0 in the gate, blobs gone after publish, decision cites, the size-mismatch rules and their tests); ADR 0059 accepted and numbered"
+  }
+}
