@@ -1,0 +1,12 @@
+{
+  "at": "2026-11-30T20:06:36Z",
+  "actor": "human:operator",
+  "artifact": "story:host-driver-supervised-workload",
+  "kind": "story",
+  "revision": 8,
+  "change": {
+    "change": "evidence",
+    "kind": "approval",
+    "source": "acceptance critic round 2 and design critic: split into slice A (lifecycle, restart never, bundle 0.33.0) and slice B (restart policy and lease); every finding of both rounds applied as written (substrate runner lines, red-on-main per item, portable fact and refusal named, decision-8 observables with reads, cgroup reads via the applied record, bounded polls, no secret_slots, list/logs/delete/not-stopped/name-taken/apertures items, the os-release image, the served-socket order, gate item as regression guard, lane-side elapsed assertion); ADR 0056 accepted"
+  }
+}

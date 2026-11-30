@@ -12,6 +12,7 @@ relations:
 - informed_by: story:confinement-adapter-on-the-wire
 - depends_on: story:sdk-drives-workload-routes
 - depends_on: story:workload-spec-names-its-user-and-stop
+- depends_on: story:host-driver-supervised-workload
 scope:
 - confidence: cited
   path: crates/b10x-substrate-sdk/src/model.rs

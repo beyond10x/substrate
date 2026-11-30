@@ -1,0 +1,302 @@
+---
+format: aep.planning-md/3
+id: story:a-workload-restarts-by-policy-and-ends-with-its-lease
+kind: story
+status: draft
+title: A workload restarts by its policy and ends with its lease
+summary: 'Consumer gap 1, second half: restart on-failure and always with back-off and failed, the restart route, lease_ttl, lease renewal and lease-expired, in the bundle after the first workload slice.'
+owner: substrate
+relations:
+- decomposes: epic:long-lived-service-on-the-host-driver
+- depends_on: story:host-driver-supervised-workload
+- depends_on: story:sdk-drives-workload-routes
+scope:
+- confidence: cited
+  path: AGENTS.md
+- confidence: cited
+  path: STATUS.md
+- confidence: cited
+  path: crates/b10x-substrate-sdk/src/lib.rs
+- confidence: cited
+  path: crates/b10x-substrate-sdk/src/model.rs
+- confidence: cited
+  path: crates/b10x-substrate-sdk/tests/managed.rs
+- confidence: cited
+  path: crates/substrate-daemon/src/app/health.rs
+- confidence: cited
+  path: crates/substrate-daemon/src/app/routes.rs
+- confidence: inferred
+  path: crates/substrate-daemon/src/app/tests/workloads.rs
+- confidence: inferred
+  path: crates/substrate-daemon/src/app/workloads.rs
+- confidence: cited
+  path: crates/substrate-daemon/tests/runtime_vectors.rs
+- confidence: cited
+  path: crates/substrate-host/src/lib.rs
+- confidence: inferred
+  path: crates/substrate-host/src/workload
+- confidence: cited
+  path: crates/substrate-store/src/schema.rs
+- confidence: cited
+  path: crates/substrate-wire/src/lib.rs
+- confidence: inferred
+  path: crates/substrate-wire/src/workload_tests.rs
+- confidence: cited
+  path: docs/design/01-contract.md
+- confidence: cited
+  path: scripts/delegated-lane.sh
+- confidence: cited
+  path: scripts/gate.sh
+- confidence: cited
+  path: xtask/src/bundle.rs
+- confidence: inferred
+  path: xtask/src/bundle/workloads.rs
+revision: 4
+---
+# Story: a workload restarts by its policy and ends with its lease
+
+## Where the requirement comes from
+
+Consumer gap 1 of the `weft` repository (`cloudspec` `docs/platform-ports.md` § 10, commit
+`2ed72c2`), second half: a Service replica that ends is started again, and a workload whose owner
+went away ends with its lease. The stakeholder is the maintainer of `weft`.
+`story:host-driver-supervised-workload` serves the first half (deploy, run, stop, start, delete,
+logs, reconcile after a daemon restart) with `restart: never` alone. This story widens it.
+
+## Decided by
+
+[ADR 0056](../../../adr/0056-a-workload-is-a-confined-run-the-daemon-supervises-on-the-host-driver.md)
+(accepted 2026-11-28, `approval-record:operator-answers-design-38-questions-2026-11-28`):
+
+- decision 2: `restart` is `never`, `on-failure` or `always`; `lease_ttl` is optional,
+  `MIN_LEASE_TTL_MS` to `MAX_LEASE_TTL_MS` (1,000 to 86,400,000);
+- decision 3: the routes restart (`POST /v1/workloads/{id}/restart`) and lease renewal
+  (`POST /v1/workloads/{id}/lease/renew`);
+- decision 4: `last_exit.cause` `lease-expired`;
+- decision 5: an end under each policy, the back-off `min(1,000 ms x 2^k, 60,000 ms)` with `k`
+  reset by a run of `WORKLOAD_STABLE_MS` (30,000 ms), `failed` after
+  `MAX_WORKLOAD_CONSECUTIVE_RESTARTS` (100) consecutive ends, a start resetting it, and restart
+  as stop then start under one operation;
+- decision 7: a lease expiry is a stop the daemon originates under its own actor, recorded
+  durably before the driver acts; a restart by policy is not an operation;
+- decision 9: the events `workload.backoff` and `workload.lease-expired`.
+
+ADR 0059 decision 10 makes this slice its own successor bundle. ADR 0056 needs the one amendment
+sentence that `story:host-driver-supervised-workload` states (the first slice cut as two
+bundles); this story adds no other.
+
+## What it adds to the first slice
+
+| | added here |
+|---|---|
+| spec | `restart` enum widened from `["never"]` to `["never", "on-failure", "always"]`; optional `lease_ttl` |
+| routes | restart, lease renewal (`adds_routes: 2`) |
+| observed states | `backoff`; the path into `failed` after `MAX_WORKLOAD_CONSECUTIVE_RESTARTS` consecutive ends (the state and `workload.failed` exist since the first slice, for a refused relaunch) |
+| `last_exit.cause` | `lease-expired` |
+| events | `workload.backoff`, `workload.lease-expired` |
+| constants | `WORKLOAD_STABLE_MS`, `MAX_WORKLOAD_CONSECUTIVE_RESTARTS`; the back-off function and its two constants exist since the first slice |
+| SDK | the restart policies on the builder of `story:sdk-drives-workload-routes`, `lease_ttl` on it, and the calls `restart` and `renew_lease` on its client |
+
+Each change is additive against the first slice's bundle: every deploy it accepts is accepted here
+with the same bytes and the same request hash, and an enum only gains values. The restart policy
+type of `story:sdk-drives-workload-routes` is `#[non_exhaustive]`, so the new variants break no
+caller of the SDK.
+
+## Scope
+
+- `crates/substrate-wire/src/lib.rs`, `crates/substrate-wire/src/workload_tests.rs`.
+- `crates/substrate-host/src/workload/` and its `tests.rs`.
+- `crates/substrate-daemon/src/app/routes.rs`, `crates/substrate-daemon/src/app/workloads.rs`,
+  `crates/substrate-daemon/src/app/tests/workloads.rs`, `crates/substrate-daemon/src/app/health.rs`.
+- `crates/substrate-store/src/schema.rs`: the lease of a workload.
+- `crates/substrate-daemon/tests/runtime_vectors.rs`: a new function
+  `runtime_clean_room_restarts_workloads_by_policy` with its own `WORKLOAD_POLICY_DELEGATED_NAMES`.
+- `crates/b10x-substrate-sdk/src/lib.rs`, `model.rs`, `tests/managed.rs`. These files are also
+  `story:sdk-drives-workload-routes`'s, which this story depends on, so the two never run at once.
+- `xtask/bundle-source/<next>/`, `contracts/substrate-wire/<next>/`, `xtask/src/bundle.rs`,
+  `xtask/src/bundle/workloads.rs`.
+- `scripts/delegated-lane.sh`, `scripts/gate.sh`, `AGENTS.md`, `STATUS.md`,
+  `docs/design/01-contract.md`.
+
+## Tests stay fast
+
+The back-off sequence, the reset, the bound of 100 consecutive ends and a stop that fails are unit
+cases on a test clock, each well under 1 s, in the gate test step. No real run waits out the back-off
+past its second step. The real runs are one function of the delegated lane,
+`runtime_clean_room_restarts_workloads_by_policy`, on the tar image of `IMAGE_PROGRAM` of the first
+slice, against one daemon. Every poll reads `GET /v1/workloads/{id}` every 100 ms up to the
+deadline its item names; a missed deadline fails the case. Each deadline covers the back-off it
+waits for, `WORKLOAD_BACKOFF_BASE_MS` (1,000 ms) for the first restart and 2,000 ms for the second,
+plus at most 3 s, and the longest is 5 s. No case makes a network request.
+
+Who enforces the 60 s bound differs by lane:
+
+- **Gate test step.** The function's portable branch and the wire and daemon units run under
+  cargo-nextest, which kills a test at 60 s (`.config/nextest.toml:5`: `slow-timeout` period
+  30 s, `terminate-after = 2`). The step keeps its 120 s budget.
+- **Delegated lane.** The lane runs `cargo test` (`scripts/delegated-lane.sh:849` for the runtime
+  vectors, `require_executed -p b10x-substrate-sdk managed` at `:776` for the SDK), which kills
+  nothing. So the policy function and each delegated SDK case assert their own elapsed time under
+  60 s (§ 9 item 3). Killing a test at 60 s on that lane is
+  `story:delegated-lane-kills-a-test-at-60-s`. This story does not depend on it, because the
+  assertions decide their own bound.
+
+A time over 5 s is named in the change.
+
+## Acceptance
+
+A workload under `on-failure` or `always` is started again after the back-off and ends `failed`
+after its bound. A restart route stops and starts it. A workload whose lease is not renewed is
+stopped with the cause `lease-expired`.
+
+**Red on main, for every item:** main has no workload route at all (no `/v1/workloads` in
+`contracts/substrate-wire/0.32.0/operations.json`). After `story:host-driver-supervised-workload`,
+the items stay red for one reason: `restart` holds `never` alone and the spec has no `lease_ttl`,
+so the deploys below are `request.schema-invalid`. Also, `0.33.0` serves no restart or lease
+renewal route. None of the tests, functions, runner lines or constants named below exists. One
+item is outside this claim: § 8 item 7 is a regression guard, green on main, and is marked as
+one.
+
+Terms are those of `story:host-driver-supervised-workload`. *Runner line:* each delegated case
+prints `runtime workloads <case>: executed`, and its `<case>` is an entry of
+`WORKLOAD_POLICY_DELEGATED_NAMES`. `scripts/delegated-lane.sh` lists each line in its
+`runtime_vectors` loop, so the lane exits 1 when one is not printed. *Host*, *daemon* and *wire
+unit* name the same test files as there.
+
+### 1. On failure
+
+1. Delegated: an `on-failure` workload of `probe cat /absent`, which exits 3 at once, is followed
+   by a poll that reads `restarts` of at least 1 within 4 s. Runner line `runtime workloads
+   on-failure restarts: executed`.
+2. Delegated: that workload's `last_exit.code` is 3 with `cause: exit`. Runner line `runtime
+   workloads on-failure last exit: executed`.
+3. Delegated: a poll of `GET /v1/events` reads a second `workload.running` for that workload
+   within 4 s of its deploy, with a `workload.backoff` between the first and the second. Runner
+   line `runtime workloads backoff event: executed`.
+4. Delegated: an `on-failure` workload of `probe sleep 1` reads `exited` within 5 s. Runner line
+   `runtime workloads on-failure exit 0 ends: executed`.
+5. Delegated: 3 s after that, it still reads `exited` with `restarts` 0. Runner line `runtime
+   workloads on-failure exit 0 not restarted: executed`.
+6. Delegated: an `on-failure` workload of `say` that is stopped reads `stopped` within 5 s with
+   `last_exit.cause: stop`. Runner line `runtime workloads on-failure stop: executed`.
+7. Delegated: 3 s after that stop it still reads `stopped`, with `restarts` unchanged: the
+   daemon's own signal is not a failure. Runner line `runtime workloads on-failure stop is not a
+   failure: executed`.
+8. Host unit `an_end_at_memory_max_is_a_failure_under_on_failure`: the end goes to `backoff` with
+   `cause: limit`.
+
+### 2. Always
+
+1. Delegated: an `always` workload of `probe sleep 1` is followed by a poll that reads `restarts`
+   of at least 1 within 5 s. Runner line `runtime workloads always restarts after exit 0:
+   executed`.
+2. Delegated: a stop of that workload is followed by a poll that reads `stopped` within 5 s.
+   Runner line `runtime workloads always stop: executed`.
+3. Delegated: 4 s after that stop, past the 2,000 ms of the next back-off, it is still `stopped`
+   with `restarts` unchanged. Runner line `runtime workloads always stays stopped: executed`.
+
+### 3. Back-off and the bound
+
+1. Host unit `the_backoff_doubles_from_1000_ms_to_60000_ms`: on a test clock, the waits before
+   restarts 1 to 8 are 1,000, 2,000, 4,000, 8,000, 16,000, 32,000, 60,000 and 60,000 ms.
+2. Host unit `a_run_of_workload_stable_ms_resets_the_backoff`: after a run of 30,000 ms, the next
+   wait is 1,000 ms.
+3. Host unit `the_100th_consecutive_end_is_failed`: the state is `failed`.
+4. Host unit `no_spawn_follows_the_100th_consecutive_end`.
+5. Host unit `a_failed_workload_emits_workload_failed`.
+6. Daemon unit `a_start_of_a_failed_workload_makes_it_starting`.
+7. Daemon unit `a_start_of_a_failed_workload_resets_its_backoff`: its next wait is 1,000 ms.
+8. Daemon unit `a_crash_loop_writes_no_ledger_row`: after 10 restarts by policy, the subject's
+   ledger holds as many rows as after the deploy (decision 7).
+9. Daemon unit `restarts_counts_each_policy_restart`: after those 10 restarts, `restarts` is 10.
+10. Daemon unit `a_policy_restart_event_names_the_deploy_as_its_cause`.
+
+### 4. The restart route
+
+1. Delegated: a restart of a running `say` workload is followed by a poll that reads `running`
+   with the run counter one higher within 5 s. Runner line `runtime workloads restart route:
+   executed`.
+2. Delegated: after it, `restarts` is one higher. Runner line `runtime workloads restart route
+   counts: executed`.
+3. Daemon unit `a_restart_writes_one_ledger_row`: counted as § 3 item 8 counts, the subject's
+   ledger holds exactly one more row after a restart of a running workload than before it.
+4. Daemon unit `a_restart_whose_stop_fails_does_not_start`.
+5. Daemon unit `a_restart_of_an_absent_workload_is_not_found`: 404 `workload.not-found`.
+
+### 5. The lease
+
+1. Delegated: a `say` workload with `lease_ttl` 1,000 is followed by a poll that reads `stopped`
+   within 5 s. Runner line `runtime workloads lease expires: executed`.
+2. Delegated: its `last_exit.cause` is `lease-expired`. Runner line `runtime workloads lease
+   cause: executed`.
+3. Delegated: `GET /v1/events` holds `workload.lease-expired` for it. Runner line `runtime
+   workloads lease event: executed`.
+4. Delegated: the cgroup of its run, read through its applied record, does not exist on the host.
+   Runner line `runtime workloads lease leaves no cgroup: executed`.
+5. Delegated: a get of it still answers the record (W8). Runner line `runtime workloads lease
+   keeps the record: executed`.
+6. Daemon unit `a_lease_expiry_is_an_operation_of_the_daemon`: the expiry is a ledger row under
+   the daemon's actor, written before the driver's stop.
+7. Delegated: a `say` workload with `lease_ttl` 2,000, renewed after 1,000 ms, still reads
+   `running` 2,500 ms after its deploy. Runner line `runtime workloads lease renewed: executed`.
+8. Daemon unit `a_renewal_of_an_absent_workload_is_not_found`: 404 `workload.not-found`.
+9. Wire unit `lease_ttl_takes_1000_and_refuses_999`: the deploy schema of this story's bundle
+   accepts a spec with `lease_ttl` 1,000 and refuses one with 999. Red after
+   `story:host-driver-supervised-workload`: its schema refuses every `lease_ttl`, so the
+   accepting half fails.
+10. Wire unit `lease_ttl_takes_86400000_and_refuses_86400001`: the same schema accepts
+    `lease_ttl` 86,400,000 and refuses 86,400,001. Red for the same reason.
+
+### 6. The wire widening
+
+1. Portable lane: a deploy with `restart: "on-failure"` answers 501 `workload.unserved`, where
+   `0.33.0` answered 422. The portable case of § 2 item 5 of
+   `story:host-driver-supervised-workload` changes to this answer in the same change.
+2. Portable lane: a deploy with `lease_ttl` 1,000 answers 501 `workload.unserved`, where `0.33.0`
+   answered 422. The case of § 2 item 6 of that story changes with it.
+3. Wire unit `a_never_deploy_hashes_as_on_0_33_0`: the request hash of a deploy with `restart:
+   "never"` and no `lease_ttl` equals its hash under `0.33.0`.
+
+### 7. SDK
+
+1. Delegated, `crates/b10x-substrate-sdk/tests/managed.rs`: a workload deployed through the builder
+   with the `on-failure` policy on a program that exits 3 reads `restarts` of at least 1 within 4 s.
+   It prints `sdk workload policy restart delegated: executed`, which `scripts/delegated-lane.sh`
+   requires.
+2. Delegated, same file: the client's `restart` call raises `restarts` by one. It prints `sdk
+   workload restart call delegated: executed`, which the lane requires.
+3. Delegated, same file: a workload deployed with `lease_ttl` 2,000 and renewed by the client's
+   `renew_lease` after 1,000 ms still reads `running` 2,500 ms after its deploy. It prints `sdk
+   workload lease renewed delegated: executed`, which the lane requires.
+
+### 8. The bundle
+
+1. `cargo xtask check-bundles <next>` exits 0, where `<next>` is the next free number after
+   `0.33.0` (`0.34.0` if nothing cuts first). On main it fails: no such source or bundle.
+2. Its `bundle.json` names the released bundle immediately below it as its predecessor
+   (`story:contract-gate-predecessor-adjacency`): `0.33.0` when nothing is cut between.
+3. That `bundle.json` states `adds_routes: 2`.
+4. `xtask/src/bundle/workloads.rs` holds `WORKLOAD_STABLE_MS` and
+   `MAX_WORKLOAD_CONSECUTIVE_RESTARTS` each to its wire constant.
+5. The same checker reads the `restart` enum of the deploy schema as exactly `["never",
+   "on-failure", "always"]`.
+6. `scripts/gate.sh` ends its `check-bundles` list with `<next>`.
+7. Regression guard, green on main and outside the red-on-main claim: `bash scripts/gate.sh` exits
+   0 with every released bundle byte for byte unchanged.
+
+### 9. The lane
+
+1. `scripts/delegated-lane.sh` lists every runner line above, and the three SDK lines of § 7.
+2. `DELEGATED_CASES` and `PORTABLE_CASES` move by the function's counts, which the lane's sum
+   assertion checks.
+3. The policy function and each delegated SDK case of § 7 read an `Instant` at their first line.
+   Before they return, each asserts that less than 60 s has passed, so a run past 60 s fails the
+   case on the delegated lane, where `cargo test` kills nothing (`scripts/delegated-lane.sh:849`,
+   `:776`). The policy function prints `runtime workloads policy elapsed <ms>`, and
+   `scripts/delegated-lane.sh` requires that line. Red on main: neither the function nor the cases
+   exist.
+
+## Depends on
+
+- `story:host-driver-supervised-workload`: the family, the routes, `0.33.0`.
+- `story:sdk-drives-workload-routes`: the workload builder and client this story extends.

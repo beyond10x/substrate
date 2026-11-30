@@ -18,7 +18,7 @@ scope:
   path: scripts/delegated-lane.sh
 - confidence: cited
   path: scripts/gate.sh
-revision: 2
+revision: 4
 ---
 # Story: a workload spec names the id its run is mapped to and the signal and grace that stop it
 
@@ -56,10 +56,12 @@ then started with bubblewrap `--uid` and `--gid`: it sees that one uid and gid, 
 daemon's, in one line of length 1. Without `user` the run keeps the daemon's own id, as today.
 A spec may name `stop: {signal?, grace_ms?}`. The signal is one of `SIGTERM`, `SIGINT`, `SIGQUIT`,
 `SIGHUP`, `SIGUSR1` and `SIGUSR2`, default `SIGTERM`. The grace runs from 0 to
-`MAX_WORKLOAD_STOP_GRACE_MS` (300,000), default `WORKLOAD_STOP_GRACE_MS` (10,000, the host process's
-value). A stop delivers the signal to the cgroup, waits the grace, then `cgroup.kill`s it (ADR 0056
-decision 5). The applied record states the user and the stop it applied. A value out of its range
-is `request.schema-invalid` (422), step 1 of ADR 0056 decision 10.
+`MAX_WORKLOAD_STOP_GRACE_MS` (300,000). Its default is `WORKLOAD_STOP_GRACE_MS`, the constant
+`story:host-driver-supervised-workload` introduces as the grace of every stop before this member
+exists; this story refers to it and does not define it. A stop delivers the signal to the cgroup,
+waits the grace, then `cgroup.kill`s it (ADR 0056 decision 5). The applied record states the user
+and the stop it applied. A value out of its range is `request.schema-invalid` (422), step 1 of
+ADR 0056 decision 10.
 
 ## Scope
 
@@ -67,12 +69,13 @@ is `request.schema-invalid` (422), step 1 of ADR 0056 decision 10.
   `--uid` and `--gid`; the stop takes the signal and the grace.
 - `crates/substrate-wire/src/lib.rs` and the successor bundle (`xtask/bundle-source/<next>/`,
   `contracts/substrate-wire/<next>/`): optional `user` and `stop` on the workload spec and the
-  applied record, `MAX_WORKLOAD_STOP_GRACE_MS`, `WORKLOAD_STOP_GRACE_MS`, the vectors of their
-  `request.schema-invalid` cases.
+  applied record, `MAX_WORKLOAD_STOP_GRACE_MS`, the vectors of their `request.schema-invalid`
+  cases. `WORKLOAD_STOP_GRACE_MS` is already on the wire from
+  `story:host-driver-supervised-workload`'s bundle; this story only names it as the default.
 - `crates/substrate-daemon/tests/runtime_vectors.rs`: two cases in the workload function of the
-  delegated lane, shape cases on the portable lane; `IMAGE_PROGRAM` (`:9633-9655`) gains `trap
-  <signal>` (prints `got <signal>` on that signal and exits 0) and `ignore <signal>` (sleeps with
-  the signal ignored).
+  delegated lane, shape cases on the portable lane; `IMAGE_PROGRAM` (`test-support/image_archive.rs`)
+  gains `trap <signal>` (prints `got <signal>` on that signal and exits 0) and `ignore <signal>`
+  (sleeps with the signal ignored).
 - `scripts/delegated-lane.sh`: the two new required lines. `scripts/gate.sh`: the successor bundle
   in the `check-bundles` list (`:134`).
 
