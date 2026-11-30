@@ -299,6 +299,7 @@ impl Store {
         crate::process_events::migrate_process_events(&connection)?;
         crate::backend::migrate_backend_objects(&connection)?;
         crate::images::migrate_images(&connection)?;
+        crate::workloads::migrate_workloads(&connection)?;
         connection.pragma_update(None, "user_version", crate::SCHEMA_VERSION)?;
         Ok(Self {
             connection: Mutex::new(connection),

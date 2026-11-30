@@ -29,6 +29,7 @@ mod responses;
 mod routes;
 mod service;
 mod sessions;
+mod workloads;
 mod workspaces;
 
 #[cfg(test)]

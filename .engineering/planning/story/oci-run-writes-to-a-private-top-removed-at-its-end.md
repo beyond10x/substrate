@@ -10,6 +10,7 @@ relations:
 - decomposes: epic:oci-image-runs-rootless-on-the-host-driver
 - depends_on: story:oci-image-received-as-blobs-by-digest
 - depends_on: story:host-driver-supervised-workload
+- depends_on: story:a-workload-restarts-by-policy-and-ends-with-its-lease
 scope:
 - confidence: cited
   path: crates/b10x-substrate-sdk/src/model.rs

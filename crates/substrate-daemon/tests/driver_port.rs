@@ -138,6 +138,19 @@ const PORT_ITEMS: &[(&str, &str)] = &[
         "returned by BackendLedger::bind_uid (crates/substrate-host/src/backend.rs:58, :85)",
     ),
     (
+        "WorkloadRun",
+        "the parameter of Driver::workload_start and Driver::workload_relaunch \
+         (crates/substrate-host/src/lib.rs:1213, :1223)",
+    ),
+    (
+        "WorkloadRunEnd",
+        "returned by Driver::workload_stop (crates/substrate-host/src/lib.rs:1227)",
+    ),
+    (
+        "WorkloadObservation",
+        "returned by Driver::workload_observe (crates/substrate-host/src/lib.rs:1240)",
+    ),
+    (
         "ProcessSupervisor",
         "the host-process port trait itself (crates/substrate-host/src/host_process/mod.rs:1210)",
     ),

@@ -1,0 +1,112 @@
+{
+  "$id": "urn:b10x:substrate-wire:0.33.0:input:workloads-deploy",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Deploys a workload (ADR 0056 decisions 2 and 10): the record is durable with desired running before the driver is reached, and the run is spawned in its own cgroup on the image.",
+  "properties": {
+    "aperture": {
+      "maxLength": 64,
+      "minLength": 1,
+      "pattern": "^[a-z][a-z0-9_]{0,63}$",
+      "type": "string"
+    },
+    "apertures": {
+      "items": {
+        "maxLength": 64,
+        "minLength": 1,
+        "pattern": "^[a-z][a-z0-9_]{0,63}$",
+        "type": "string"
+      },
+      "maxItems": 8,
+      "minItems": 2,
+      "type": "array",
+      "uniqueItems": true
+    },
+    "argv": {
+      "items": {
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "maxItems": 256,
+      "minItems": 1,
+      "type": "array"
+    },
+    "cwd": {
+      "maxLength": 4095,
+      "minLength": 1,
+      "pattern": "^/",
+      "type": "string"
+    },
+    "env": {
+      "additionalProperties": {
+        "maxLength": 4096,
+        "type": "string"
+      },
+      "maxProperties": 64,
+      "propertyNames": {
+        "maxLength": 128,
+        "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+      },
+      "type": "object"
+    },
+    "image": {
+      "$ref": "../common.json#/$defs/image-ref"
+    },
+    "labels": {
+      "$ref": "../common.json#/$defs/labels"
+    },
+    "limits": {
+      "$ref": "../common.json#/$defs/workload-limits"
+    },
+    "name": {
+      "$ref": "../common.json#/$defs/workload-name"
+    },
+    "restart": {
+      "$ref": "../common.json#/$defs/workload-restart"
+    }
+  },
+  "required": [
+    "name",
+    "image",
+    "argv",
+    "env",
+    "restart",
+    "limits",
+    "labels"
+  ],
+  "title": "workloads-deploy operation input",
+  "type": "object",
+  "x-b10x-refusals": [
+    {
+      "class": "unserved",
+      "code": "workload.unserved",
+      "status": 501
+    },
+    {
+      "class": "exhausted",
+      "code": "workload.limit",
+      "status": 429
+    },
+    {
+      "class": "refused",
+      "code": "workload.cpu-over-ceiling",
+      "status": 422
+    },
+    {
+      "class": "conflict",
+      "code": "workload.name-taken",
+      "status": 409
+    },
+    {
+      "class": "refused",
+      "code": "image.not-found",
+      "status": 404
+    },
+    {
+      "class": "unserved",
+      "code": "image.archive-unserved",
+      "status": 501
+    }
+  ]
+}

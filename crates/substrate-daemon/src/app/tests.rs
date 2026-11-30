@@ -2107,6 +2107,8 @@ mod images;
 
 mod images_security_review;
 
+mod workloads;
+
 /// A driver that states a snapshot and dispatches nothing, for the cases of a test module that
 /// hold an answer the daemon gives before dispatch. This file is the test composition root, so
 /// it is the one place such a driver is written (`tests/driver_port.rs`).
@@ -2490,6 +2492,373 @@ mod snapshot_driver {
 
         fn completed_execs(&self) -> Vec<ExecObservation> {
             unreachable!("{DISPATCH}")
+        }
+
+        fn set_exec_lease(&self, _id: &str, _lease: Option<LeaseObservation>) {
+            unreachable!("{DISPATCH}")
+        }
+
+        fn acknowledge_exec(&self, _persisted: &ExecObservation) {
+            unreachable!("{DISPATCH}")
+        }
+
+        fn discard_superseded_exec(&self, _id: &str) {
+            unreachable!("{DISPATCH}")
+        }
+    }
+}
+
+/// A driver that runs workloads in memory, for the workload routes' cases
+/// (`app/tests/workloads.rs`): it records every workload call in order, keeps one cgroup per
+/// running workload, answers the observation a case sets, and receives an image upload as its
+/// bytes. Written here because this file is the test composition root.
+mod workload_driver {
+    use std::collections::{BTreeSet, HashMap};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use parking_lot::Mutex;
+    use substrate_host::{
+        DispatchOutcome, Driver, DriverError, ExecObservation, Listed, WorkloadObservation,
+        WorkloadRun, WorkloadRunEnd, WorkspaceDestroyProgress,
+    };
+    use substrate_store::Store;
+    use substrate_wire::{
+        AppliedNetwork, CapabilitySnapshot, ExecOutputQuery, ExecSignalInput, ExecStartInput,
+        FileAbsence, FileObservation, FileReadQuery, FileReadResult, LeaseObservation, OutputSlice,
+        WorkloadApplied, WorkloadLogLine, Workspace, WorkspaceCreateInput,
+    };
+
+    const DISPATCH: &str = "a workload driver runs workloads and receives images only";
+
+    /// What the workload driver did and holds.
+    #[derive(Default)]
+    pub(in crate::app::tests) struct WorkloadMemory {
+        /// The snapshot `machine` answers; a case edits it between two applications.
+        pub(in crate::app::tests) snapshot: Mutex<Option<CapabilitySnapshot>>,
+        /// Every workload call, in order: `start <id> <run>`, `relaunch <id> <run>`,
+        /// `stop <id>`, `clear <id>`, `forget <id>`.
+        pub(in crate::app::tests) calls: Mutex<Vec<String>>,
+        /// The workloads a cgroup of exists.
+        pub(in crate::app::tests) cgroups: Mutex<BTreeSet<String>>,
+        /// Whether a removal of a workload's cgroups fails.
+        pub(in crate::app::tests) failing_clear: AtomicBool,
+        pub(in crate::app::tests) observations: Mutex<HashMap<String, WorkloadObservation>>,
+        /// The lines every ring answers.
+        pub(in crate::app::tests) lines: Mutex<Vec<WorkloadLogLine>>,
+        /// The digest of each upload's bytes, by key.
+        uploads: Mutex<HashMap<String, Vec<u8>>>,
+    }
+
+    impl WorkloadMemory {
+        pub(in crate::app::tests) fn calls(&self) -> Vec<String> {
+            self.calls.lock().clone()
+        }
+
+        pub(in crate::app::tests) fn set_ended(&self, id: &str, run: u64, end: WorkloadRunEnd) {
+            self.cgroups.lock().remove(id);
+            self.observations
+                .lock()
+                .insert(id.to_owned(), WorkloadObservation::Ended { run, end });
+        }
+
+        pub(in crate::app::tests) fn is_running(&self, id: &str) -> bool {
+            matches!(
+                self.observations.lock().get(id),
+                Some(WorkloadObservation::Running { .. })
+            )
+        }
+    }
+
+    struct WorkloadDriver(Arc<WorkloadMemory>);
+
+    /// The snapshot of the minimum host driver with `workload.supervised` and `image.archive`,
+    /// as `edit` leaves it.
+    pub(in crate::app::tests) fn workload_snapshot(
+        directory: &std::path::Path,
+        edit: impl FnOnce(&mut CapabilitySnapshot),
+    ) -> CapabilitySnapshot {
+        let mut snapshot = super::minimum_host_driver(directory).machine();
+        snapshot.facts.workload_supervised = Some(true);
+        snapshot.facts.image_archive = Some(substrate_wire::ImageArchiveFacts {
+            max_archive_bytes: substrate_wire::MAX_IMAGE_ARCHIVE_BYTES,
+            max_unpacked_bytes: substrate_wire::MAX_IMAGE_UNPACKED_BYTES,
+            max_entries: substrate_wire::MAX_IMAGE_ENTRIES,
+        });
+        edit(&mut snapshot);
+        snapshot
+    }
+
+    /// An application over `store` whose driver is the workload driver over `memory`.
+    pub(in crate::app::tests) fn workload_app_over(
+        store: Arc<Store>,
+        memory: Arc<WorkloadMemory>,
+        deployment: &str,
+    ) -> Arc<crate::app::App> {
+        crate::app::App::new(store, Arc::new(WorkloadDriver(memory)), deployment)
+            .expect("application")
+    }
+
+    /// [`workload_app_over`] a fresh in-memory store, with the snapshot `edit` leaves.
+    pub(in crate::app::tests) fn workload_app(
+        deployment: &str,
+        edit: impl FnOnce(&mut CapabilitySnapshot),
+    ) -> (
+        tempfile::TempDir,
+        Arc<crate::app::App>,
+        Arc<WorkloadMemory>,
+        Arc<Store>,
+    ) {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let memory = Arc::new(WorkloadMemory::default());
+        *memory.snapshot.lock() = Some(workload_snapshot(directory.path(), edit));
+        let store = Arc::new(Store::open(":memory:").expect("state store"));
+        let app = workload_app_over(Arc::clone(&store), Arc::clone(&memory), deployment);
+        (directory, app, memory, store)
+    }
+
+    fn applied(run: &WorkloadRun) -> WorkloadApplied {
+        WorkloadApplied {
+            image: run.spec.image.clone(),
+            run: run.run,
+            cgroup: format!("substrate-{}-{}", run.id, run.run),
+            network: AppliedNetwork::None,
+            capability_snapshot: run.capability_snapshot.clone(),
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Driver for WorkloadDriver {
+        fn machine(&self) -> CapabilitySnapshot {
+            self.0.snapshot.lock().clone().expect("a snapshot")
+        }
+
+        fn workload_cpu_ceiling_millicores(&self) -> Option<u64> {
+            Some(1_000)
+        }
+
+        async fn workload_start(&self, run: &WorkloadRun) -> Result<WorkloadApplied, DriverError> {
+            self.0
+                .calls
+                .lock()
+                .push(format!("start {} {}", run.id, run.run));
+            self.0.cgroups.lock().insert(run.id.clone());
+            let applied = applied(run);
+            self.0.observations.lock().insert(
+                run.id.clone(),
+                WorkloadObservation::Running {
+                    run: run.run,
+                    applied: applied.clone(),
+                },
+            );
+            Ok(applied)
+        }
+
+        fn workload_relaunch(&self, run: WorkloadRun) {
+            self.0
+                .calls
+                .lock()
+                .push(format!("relaunch {} {}", run.id, run.run));
+            // As the host driver's: no spawn while a cgroup of the workload exists.
+            if self.0.cgroups.lock().contains(&run.id) {
+                self.0
+                    .observations
+                    .lock()
+                    .insert(run.id.clone(), WorkloadObservation::Unknown);
+                return;
+            }
+            self.0.cgroups.lock().insert(run.id.clone());
+            let applied = applied(&run);
+            self.0.observations.lock().insert(
+                run.id.clone(),
+                WorkloadObservation::Running {
+                    run: run.run,
+                    applied,
+                },
+            );
+        }
+
+        async fn workload_stop(&self, id: &str) -> Result<Option<WorkloadRunEnd>, DriverError> {
+            self.0.calls.lock().push(format!("stop {id}"));
+            let held = self.0.cgroups.lock().remove(id);
+            self.0
+                .observations
+                .lock()
+                .insert(id.to_owned(), WorkloadObservation::Stopped);
+            Ok(held.then(|| WorkloadRunEnd {
+                code: None,
+                signal: Some("SIGTERM".to_owned()),
+                limit: false,
+            }))
+        }
+
+        async fn workload_clear(&self, id: &str) -> Result<(), DriverError> {
+            self.0.calls.lock().push(format!("clear {id}"));
+            if self.0.failing_clear.load(Ordering::SeqCst) {
+                return Err(DriverError::failed(
+                    "workload.cgroup-not-empty",
+                    "a removal that fails",
+                ));
+            }
+            self.0.cgroups.lock().remove(id);
+            Ok(())
+        }
+
+        fn workload_observe(&self, id: &str) -> WorkloadObservation {
+            self.0
+                .observations
+                .lock()
+                .get(id)
+                .cloned()
+                .unwrap_or(WorkloadObservation::Absent)
+        }
+
+        fn workload_cgroup_exists(&self, id: &str) -> bool {
+            self.0.cgroups.lock().contains(id)
+        }
+
+        fn workload_logs(&self, _id: &str, _max_bytes: u64) -> (Vec<WorkloadLogLine>, u64) {
+            (self.0.lines.lock().clone(), 0)
+        }
+
+        fn workload_forget(&self, id: &str) {
+            self.0.calls.lock().push(format!("forget {id}"));
+        }
+
+        async fn image_upload_begin(
+            &self,
+            upload: &str,
+            _kind: substrate_wire::ImageKind,
+        ) -> Result<(), DriverError> {
+            self.0.uploads.lock().insert(upload.to_owned(), Vec::new());
+            Ok(())
+        }
+
+        async fn image_upload_append(
+            &self,
+            upload: &str,
+            _blob: Option<&str>,
+            _offset: u64,
+            bytes: &[u8],
+        ) -> Result<u64, DriverError> {
+            let mut uploads = self.0.uploads.lock();
+            let staged = uploads.entry(upload.to_owned()).or_default();
+            staged.extend_from_slice(bytes);
+            Ok(staged.len() as u64)
+        }
+
+        async fn image_upload_complete(
+            &self,
+            upload: &str,
+            digest: &str,
+            _size_bytes: u64,
+        ) -> Result<substrate_host::ImageUnpacked, DriverError> {
+            self.0.uploads.lock().remove(upload);
+            Ok(substrate_host::ImageUnpacked {
+                digest: digest.to_owned(),
+                entries: Some(1),
+                unpacked_bytes: Some(1),
+            })
+        }
+
+        async fn image_delete(&self, _digest: &str) -> Result<(), DriverError> {
+            Ok(())
+        }
+
+        async fn shutdown(&self) -> Result<(), DriverError> {
+            unreachable!("{DISPATCH}")
+        }
+
+        fn workspace_root_identity(&self, _id: &str) -> Result<String, DriverError> {
+            unreachable!("{DISPATCH}")
+        }
+
+        async fn create_workspace(
+            &self,
+            _id: &str,
+            _root_name: &str,
+            _input: &WorkspaceCreateInput,
+        ) -> DispatchOutcome<Workspace> {
+            unreachable!("{DISPATCH}")
+        }
+
+        async fn observe_workspace(
+            &self,
+            _id: &str,
+            _root_name: &str,
+            _previous: &Workspace,
+        ) -> Result<Workspace, DriverError> {
+            unreachable!("{DISPATCH}")
+        }
+
+        async fn read_workspace_path(
+            &self,
+            _workspace_id: &str,
+            _root_name: &str,
+            _path: &str,
+            _query: &FileReadQuery,
+        ) -> Result<Listed<FileReadResult>, DriverError> {
+            unreachable!("{DISPATCH}")
+        }
+
+        async fn write_workspace_file(
+            &self,
+            _workspace_id: &str,
+            _root_name: &str,
+            _path: &str,
+            _content: &[u8],
+        ) -> Result<FileObservation, DriverError> {
+            unreachable!("{DISPATCH}")
+        }
+
+        async fn delete_workspace_file(
+            &self,
+            _workspace_id: &str,
+            _root_name: &str,
+            _path: &str,
+        ) -> Result<FileAbsence, DriverError> {
+            unreachable!("{DISPATCH}")
+        }
+
+        async fn destroy_workspace(
+            &self,
+            _workspace_id: &str,
+            _root_name: &str,
+        ) -> Result<WorkspaceDestroyProgress, DriverError> {
+            unreachable!("{DISPATCH}")
+        }
+
+        async fn start_exec(
+            &self,
+            _id: &str,
+            _workspace_root_name: &str,
+            _input: &ExecStartInput,
+        ) -> DispatchOutcome<ExecObservation> {
+            unreachable!("{DISPATCH}")
+        }
+
+        async fn observe_exec(&self, _id: &str) -> Result<ExecObservation, DriverError> {
+            unreachable!("{DISPATCH}")
+        }
+
+        async fn output(
+            &self,
+            _id: &str,
+            _query: &ExecOutputQuery,
+        ) -> Result<OutputSlice, DriverError> {
+            unreachable!("{DISPATCH}")
+        }
+
+        async fn signal(
+            &self,
+            _id: &str,
+            _input: &ExecSignalInput,
+        ) -> Result<ExecObservation, DriverError> {
+            unreachable!("{DISPATCH}")
+        }
+
+        fn completed_execs(&self) -> Vec<ExecObservation> {
+            Vec::new()
         }
 
         fn set_exec_lease(&self, _id: &str, _lease: Option<LeaseObservation>) {

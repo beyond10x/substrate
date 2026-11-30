@@ -166,6 +166,11 @@ pub trait Authority: Send + Sync {
     fn process_id(&self) -> String {
         format!("{}{}", substrate_wire::PROCESS_ID_PREFIX, Ulid::generate())
     }
+    /// A fresh workload id (ADR 0056): `wl_` and ASCII alphanumerics, at most
+    /// `MAX_WORKLOAD_ID_CHARS`. Defaulted, as `process_id` is.
+    fn workload_id(&self) -> String {
+        format!("{}{}", substrate_wire::WORKLOAD_ID_PREFIX, Ulid::generate())
+    }
     /// Returns durable wall and boot-relative evidence for lease accounting.
     ///
     /// # Errors
@@ -275,6 +280,10 @@ pub struct App {
     /// The bytes of unpacked data the image store holds, charged per record; a subject's share
     /// is a quarter of it. Set by the composition root from `--image-store-bytes`.
     pub image_store_bytes: u64,
+    /// The lock stripes of the workload routes and the supervisor round (ADR 0056).
+    pub(super) workload_locks: super::workloads::WorkloadLocks,
+    /// The reconcile pass of ADR 0056 decision 8, run once before any workload route answers.
+    pub(super) workload_reconcile: tokio::sync::OnceCell<()>,
     maintenance_nudge: Notify,
     /// Claimed sessions whose containment kill is unproven, retried by `contain_pending`.
     pub(super) containments: PendingContainments,
@@ -432,6 +441,8 @@ impl App {
             image_locks: super::images::ImageLocks::default(),
             image_trees: super::images::ImageTrees::default(),
             image_store_bytes: super::images::DEFAULT_IMAGE_STORE_BYTES,
+            workload_locks: super::workloads::WorkloadLocks::default(),
+            workload_reconcile: tokio::sync::OnceCell::new(),
             maintenance_nudge: Notify::new(),
             containments: PendingContainments::default(),
             blocking_store_slots: Arc::new(Semaphore::new(16)),
@@ -558,6 +569,9 @@ impl App {
         // family's rules (ADR 0036 S1, S3) before the generic restart pass marks every open
         // operation unknown. Then the supervisor clock fires due leases and deadlines.
         self.supervise_host_processes().await;
+        // ADR 0056 decision 8: the first round reconciles the workloads an earlier daemon left;
+        // every round then records what the driver observed of each run.
+        self.supervise_workloads().await;
         let observed_at = self.authority.now();
         let _ = self
             .store_io(|| {

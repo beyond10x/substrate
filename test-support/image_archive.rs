@@ -12,15 +12,69 @@
 use std::path::Path;
 
 /// The program an image puts in its `/bin`: `cat <path>` and `sleep <seconds>`; `cat` of a path
-/// it cannot open exits 3.
+/// it cannot open exits 3. For a workload (ADR 0056): `say <text>` writes `<text> out` to stdout
+/// and `<text> err` to stderr, then waits for a signal, so a `SIGTERM` ends it; `connect <ip>
+/// <port>` writes `rc=<rc> errno=<name>` of one TCP connect; `userns` writes `rc=<rc>` of an
+/// `unshare(CLONE_NEWUSER)`; `env` writes its environment, one `NAME=value` a line.
 pub const IMAGE_PROGRAM: &str = r#"
+#define _GNU_SOURCE
+#include <arpa/inet.h>
+#include <errno.h>
 #include <fcntl.h>
+#include <netinet/in.h>
+#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
+extern char **environ;
+
+static const char *errno_name(int number) {
+    switch (number) {
+    case 0: return "0";
+    case ENETUNREACH: return "ENETUNREACH";
+    case ECONNREFUSED: return "ECONNREFUSED";
+    case EHOSTUNREACH: return "EHOSTUNREACH";
+    case EPERM: return "EPERM";
+    case EACCES: return "EACCES";
+    case EINVAL: return "EINVAL";
+    case ENOSPC: return "ENOSPC";
+    case ENOSYS: return "ENOSYS";
+    case ETIMEDOUT: return "ETIMEDOUT";
+    default: return "other";
+    }
+}
+
 int main(int argc, char **argv) {
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    if (argc == 3 && !strcmp(argv[1], "say")) {
+        printf("%s out\n", argv[2]);
+        fprintf(stderr, "%s err\n", argv[2]);
+        for (;;) pause();
+    }
+    if (argc == 4 && !strcmp(argv[1], "connect")) {
+        struct sockaddr_in address;
+        memset(&address, 0, sizeof address);
+        address.sin_family = AF_INET;
+        address.sin_port = htons((unsigned short)atoi(argv[3]));
+        inet_pton(AF_INET, argv[2], &address.sin_addr);
+        int fd = socket(AF_INET, SOCK_STREAM, 0);
+        int rc = fd < 0 ? -1 : connect(fd, (struct sockaddr *)&address, sizeof address);
+        int number = rc == 0 ? 0 : errno;
+        printf("rc=%d errno=%s\n", rc, errno_name(number));
+        return 0;
+    }
+    if (argc == 2 && !strcmp(argv[1], "userns")) {
+        int rc = unshare(CLONE_NEWUSER);
+        printf("rc=%d\n", rc);
+        return 0;
+    }
+    if (argc == 2 && !strcmp(argv[1], "env")) {
+        for (char **entry = environ; *entry; entry++) printf("%s\n", *entry);
+        return 0;
+    }
     if (argc == 3 && !strcmp(argv[1], "cat")) {
         int fd = open(argv[2], O_RDONLY);
         if (fd < 0) return 3;

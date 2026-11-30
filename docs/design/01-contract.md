@@ -217,6 +217,15 @@ restart: never|on-failure|always, resources?, lease_ttl?, labels}`.
   A driver that cannot currently answer reports `observed: null` — unknown, not "running".
 - Mounts reference volumes or workspaces `{target, path, ro}`.
 
+Served on the host driver from bundle `0.33.0` (ADR 0056, first slice): deploy, list, get, stop,
+start, delete and logs under the `exec` scope, on an image the subject uploaded (`image:
+{digest}`), with `argv`, `cwd`, a plain `env`, `restart: never` alone, `limits` (`processes`,
+`memory_bytes`, `cpu_millicores`, no timeout) and at most one of `aperture` and `apertures`. The
+run is confined exactly as an exec. A workload does not survive its daemon: after a restart each
+running one is relaunched as a new run once every cgroup of it is gone. Not served yet: replace,
+the restart route, the log stream, the other restart policies, `lease_ttl`, `secret_slots`,
+mounts and endpoints.
+
 ### 3.4 Image — build, pull, push
 
 | Operation | Method & path | risk | idempotency | effects |
@@ -387,7 +396,7 @@ One contract, three drivers. Cells are v1 intent; ✗ answers `unserved` and is 
 | Workspace (git materialize, guarded files, snapshot) | ✓ (substrate-owned confined tree) | ✓ (host tree, bind-mounted) | PVC + init container |
 | Exec: run / background | ✓ processes, bwrap profiles | ✓ container per exec | pod / `exec` |
 | Exec: interactive session | ✓ PTY | ✓ `exec -it` equivalent | `kubectl exec` equivalent |
-| Workload | ✗ (no image runtime) | ✓ `--restart` policies | Deployment |
+| Workload | ✓ from an uploaded image, `restart: never` (ADR 0056, bundle `0.33.0`) | ✓ `--restart` policies | Deployment |
 | Image: build / pull / push | ✗ | ✓ (`build.confined: false`) | kaniko/buildkit (confined) |
 | Volume | ✓ directories | ✓ docker volumes | PVC |
 | Endpoint: loopback / lan / tunnel | ✓ / config-gated / ✓ | ✓ / config-gated / ✓ | Service / config-gated / port-forward |

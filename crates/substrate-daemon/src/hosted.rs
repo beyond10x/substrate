@@ -501,6 +501,9 @@ pub(crate) fn required_scope(path: &str) -> Option<&'static str> {
         || path.starts_with("/v1/sessions")
         || path == "/v1/images"
         || path.starts_with("/v1/images/")
+        // ADR 0056: a workload is a long-lived confined run, the same authority as an exec.
+        || path == "/v1/workloads"
+        || path.starts_with("/v1/workloads/")
     {
         Some("exec")
     } else if path.starts_with("/v1/processes") {
@@ -654,6 +657,9 @@ mod tests {
             ("/v1/images", Some("exec")),
             ("/v1/images/sha256:0/chunks", Some("exec")),
             ("/v1/imagesx", None),
+            ("/v1/workloads", Some("exec")),
+            ("/v1/workloads/wl_test/logs", Some("exec")),
+            ("/v1/workloadsx", None),
             ("/v1/processes", Some("process")),
             ("/v1/processes/stop", Some("process")),
             ("/v1/processes/proc_test/logs", Some("process")),

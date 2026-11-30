@@ -239,7 +239,7 @@ impl Check {
 /// Every code `substrate_refusals_total` names: the codes the wire crate names as constants.
 /// Any other code is counted as `other`. `tests::the_refusal_codes_are_the_wire_constants` holds
 /// this list to the wire crate's source, so a constant added there fails until it is added here.
-const REFUSAL_CODES: [&str; 143] = [
+const REFUSAL_CODES: [&str; 149] = [
     substrate_wire::EXEC_METRICS_UNSERVED,
     substrate_wire::EXEC_SCRATCH_QUOTA_UNSERVED,
     substrate_wire::EXEC_SCRATCH_QUOTA_LIMIT,
@@ -353,6 +353,12 @@ const REFUSAL_CODES: [&str; 143] = [
     substrate_wire::SESSION_TIMEOUT_INVALID,
     substrate_wire::SESSION_CAPTURE_DISALLOWED,
     substrate_wire::SESSION_CAPTURE_UNSERVED,
+    substrate_wire::WORKLOAD_UNSERVED,
+    substrate_wire::WORKLOAD_LIMIT,
+    substrate_wire::WORKLOAD_CPU_OVER_CEILING,
+    substrate_wire::WORKLOAD_NAME_TAKEN,
+    substrate_wire::WORKLOAD_NOT_FOUND,
+    substrate_wire::WORKLOAD_NOT_STOPPED,
     substrate_wire::PROCESS_HOST_UNSERVED,
     substrate_wire::PROCESS_HOST_POSTURE_REFUSED,
     substrate_wire::PROCESS_HOST_SUBJECT_MISMATCH,
@@ -1322,8 +1328,8 @@ mod tests {
             None,
             Some("linux"),
         );
-        assert_eq!(SERIES_MAXIMUM, 615);
-        assert_eq!(HOST_SERIES_MAXIMUM, 616);
+        assert_eq!(SERIES_MAXIMUM, 621);
+        assert_eq!(HOST_SERIES_MAXIMUM, 622);
         assert_eq!(samples(&exposition).len(), HOST_SERIES_MAXIMUM);
         let refusals = samples(&exposition)
             .iter()
@@ -1549,7 +1555,7 @@ mod tests {
             )
         );
         assert_eq!(samples(&namespace).len(), KUBERNETES_SERIES_MAXIMUM);
-        assert_eq!(KUBERNETES_SERIES_MAXIMUM, 616);
+        assert_eq!(KUBERNETES_SERIES_MAXIMUM, 622);
     }
 
     /// The scrape states the driver's count as it is, so one more collision is one more on the

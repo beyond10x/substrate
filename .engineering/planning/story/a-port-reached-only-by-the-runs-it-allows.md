@@ -11,6 +11,7 @@ relations:
 - depends_on: story:inbound-endpoint-for-a-confined-exec
 - depends_on: story:host-driver-supervised-workload
 - depends_on: story:sdk-drives-workload-routes
+- depends_on: story:a-workload-restarts-by-policy-and-ends-with-its-lease
 scope:
 - confidence: cited
   path: crates/b10x-substrate-sdk/src/lib.rs

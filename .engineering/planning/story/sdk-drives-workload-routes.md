@@ -4,7 +4,7 @@ id: story:sdk-drives-workload-routes
 kind: story
 status: draft
 title: The Rust SDK drives the workload routes
-summary: 'A workload client in b10x-substrate-sdk: deploy, get, list, stop, start, restart, delete, logs, lease renewal and the workload events, keyed and replayed.'
+summary: 'A workload client in b10x-substrate-sdk: deploy, get, list, stop, start, delete, logs and the workload events, keyed and replayed; restart and lease renewal come with story:a-workload-restarts-by-policy-and-ends-with-its-lease.'
 owner: substrate
 relations:
 - decomposes: epic:oci-image-runs-rootless-on-the-host-driver
@@ -20,7 +20,7 @@ scope:
   path: crates/b10x-substrate-sdk/tests/managed.rs
 - confidence: cited
   path: scripts/delegated-lane.sh
-revision: 3
+revision: 6
 ---
 # Story: the Rust SDK drives the workload routes
 
@@ -36,7 +36,12 @@ items 1 to 3). The stakeholder is the session that maintains `weft`.
 - ADR 0056 decision 3 serves deploy, get, list, stop, start, restart, delete, logs and lease
   renewal, and decision 9 adds the `workload.*` events
   (`adr/0056-a-workload-is-a-confined-run-the-daemon-supervises-on-the-host-driver.md:86-99`, `:163`).
-  `story:host-driver-supervised-workload` builds them on the wire and names no SDK call.
+  They land in two bundles. `story:host-driver-supervised-workload` (`0.33.0`) builds deploy,
+  get, list, stop, start, delete, logs and the events `workload.deployed`, `.running`, `.exited`,
+  `.failed`, `.stopping`, `.stopped` and `.deleted`, with `restart: never` alone.
+  `story:a-workload-restarts-by-policy-and-ends-with-its-lease` (the next bundle) builds restart,
+  lease renewal, `lease_ttl`, the policies `on-failure` and `always`, and the events
+  `workload.backoff` and `workload.lease-expired`. Neither names an SDK call.
 - ADR 0056 decision 10 puts `workload.unserved` (501) second, after the shape, on a deploy (`:173`).
 - The SDK has 67 public async calls, none for a workload and none for an image
   (`grep -c "pub async fn" crates/b10x-substrate-sdk/src/lib.rs`). The image client is
@@ -50,14 +55,22 @@ items 1 to 3). The stakeholder is the session that maintains `weft`.
 
 ## Outcome
 
-The SDK has a workload client. It deploys a spec built by a builder with every member of the
-bundle of `story:host-driver-supervised-workload`: image, `argv`, `cwd`, `env`, `restart`,
-`limits`, `lease_ttl`, `labels` and apertures. A later story that adds a spec member adds its
-builder method. The client reads a workload and lists them, and it stops, starts, restarts and
-deletes one. It reads the log ring, renews the lease and follows the `workload.*` events of one
+The SDK has a workload client for the routes of `story:host-driver-supervised-workload`. It
+deploys a spec built by a builder with every member of that story's bundle (`0.33.0`): image,
+`argv`, `cwd`, `env`, `restart`, `limits`, `labels` and apertures. The restart policy is a
+`#[non_exhaustive]` enum whose one variant is `Never`. The client reads a workload and lists them,
+stops, starts and deletes one, reads the log ring, and follows the `workload.*` events of one
 workload. Every mutation carries an operation id and replays its stored outcome on a retry, as the
-other clients of the SDK do. Each refusal of ADR 0056 decision 10 arrives as its code. `Machine`
-gains one accessor, `workload_supervised()`, for the fact of the workload family.
+other clients of the SDK do. Each refusal of ADR 0056 decision 10 that `0.33.0` serves arrives as
+its code. `Machine` gains one accessor, `workload_supervised()`, for the fact of the workload
+family.
+
+Not in this story: the restart call, the lease renewal call, `lease_ttl` on the builder and the
+policies `OnFailure` and `Always`. `story:a-workload-restarts-by-policy-and-ends-with-its-lease`
+adds them with its routes, as any later story that adds a spec member adds its builder method.
+This story therefore depends on `story:host-driver-supervised-workload` alone among the workload
+stories, and the stories that read only the builder and the record need not wait for restart
+policy.
 
 ## Scope
 

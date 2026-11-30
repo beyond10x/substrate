@@ -63,7 +63,7 @@ Consumers today, each pin read from its manifest on the default branch on 2026-1
 | mantle | `crates/mantle/Cargo.toml` @ `fc141b9` | `b10x-substrate-sdk` | rev `65304ed` (tag `0.7.10`) |
 
 The tagged Substrate releases are software releases, not the similarly numbered historical contract
-bundles. The current development bundle is `substrate-wire/0.32.0` (`ADVERTISED_CONTRACT_BUNDLE` in
+bundles. The current development bundle is `substrate-wire/0.33.0` (`ADVERTISED_CONTRACT_BUNDLE` in
 `crates/substrate-wire/src/lib.rs`), which no release publishes yet; the `0.28.0` and `0.29.0`
 release workflows pin `0.29.0`, release `0.27.0` published
 `0.28.0`, releases `0.22.0` to

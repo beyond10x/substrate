@@ -1,0 +1,25 @@
+{
+  "$schema": "schemas/compatibility.json",
+  "contract": "substrate-wire",
+  "development_constraints": [
+    "This development bundle is contract-execution-ready but cannot satisfy a stable dependency.",
+    "Passing the bundle gate proves bundle integrity; it does not claim producer or host-driver conformance.",
+    "No compatibility promise begins before a signed stable release."
+  ],
+  "request_policy": "closed",
+  "response_policy": "closed-route-selected-envelopes",
+  "status": "development",
+  "supported_api_majors": [
+    1,
+    2
+  ],
+  "version": "0.33.0",
+  "client_visible_changes": [
+    "0.33.0 adds seven routes and preserves the 51 routes of 0.32.0 (ADR 0056, first slice). It publishes workloads: a long-lived run of one program from one image, confined exactly as an exec on the host driver, which the daemon supervises until it is stopped. The routes are workloads.deploy (POST /v1/workloads), workloads.list (GET /v1/workloads), workloads.get (GET /v1/workloads/{workload_id}), workloads.stop (POST /v1/workloads/{workload_id}/stop), workloads.start (POST /v1/workloads/{workload_id}/start), workloads.delete (DELETE /v1/workloads/{workload_id}) and workloads.logs (GET /v1/workloads/{workload_id}/logs), all under the exec scope of a hosted listener; the four mutations are keyed.",
+    "A deploy names name (^[a-z0-9][a-z0-9-]*$, at most 63 bytes, unique per subject), image: {digest} (the subject's available image record), argv, cwd (absolute, / when absent), env (a plain map of non-secret values, kept in the daemon's store for a relaunch and never answered), restart (never alone in this bundle; a later bundle widens the enum), limits {processes, memory_bytes, cpu_millicores} with no timeout and no CPU budget, labels, and at most one of aperture and apertures, selected as an exec selects them. A limits member timeout_ms or cpu_millis, another restart value and a lease_ttl member are request.schema-invalid (422).",
+    "A workload record states id (^wl_[A-Za-z0-9]+$, at most 32 characters), the spec with env_names in place of env, desired (running, stopped), observed {state, probed_at} or null when the daemon cannot answer, restarts, last_exit {code, signal, at, cause} or null, the applied record of its current run {image, run, cgroup, network, capability_snapshot}, and created_at. The observed states are starting, running, stopping, stopped, exited and failed; a cause is exit, signal, limit, stop, daemon-restart or start-failed.",
+    "A stop signals the run's cgroup with SIGTERM, waits WORKLOAD_STOP_GRACE_MS (10000, the host-process grace), kills the cgroup and observes it empty; a stopped workload answers its record unchanged. A start from stopped, exited or failed begins a new run and counts it in restarts; from any other state it answers the record unchanged. A delete is allowed at rest with no cgroup of the workload left. Under restart never an ended run is exited. The log read answers the newest lines of a ring of MAX_WORKLOAD_LOG_BYTES (8388608) per workload, each line cut at 16384 bytes, at most MAX_WORKLOAD_LOG_READ_BYTES (1048576) of text per read.",
+    "A workload does not survive its daemon: after a restart each workload whose desired state is running is observed null, every cgroup of it is removed (the removal retried after WORKLOAD_BACKOFF_BASE_MS (1000) doubling to WORKLOAD_BACKOFF_MAX_MS (60000)), and only then relaunched as a new run that restarts counts, with last_exit cause daemon-restart. A relaunch whose predicate no longer holds ends failed, cause start-failed, and its workload.failed event names the refusal. Events workload.deployed, .running, .exited, .failed, .stopping, .stopped and .deleted carry resource_kind workload and the observation workload-transition {workload, state, restarts, last_exit, refusal}; none carries env or a log byte.",
+    "The capability snapshot may publish workload.supervised (true) only where the exec confinement floor and a throwaway image-view run were both proved. The refusals, each with a vector, in the order a deploy earns them: request.schema-invalid (422), workload.unserved (501), workload.limit (429, MAX_WORKLOADS_PER_SUBJECT 32 or MAX_WORKLOADS_PER_DEPLOYMENT 128), workload.cpu-over-ceiling (422), workload.name-taken (409), then image.not-found (404) or image.archive-unserved (501), then the aperture codes of an exec start; workload.not-found (404) for a workload of no or another subject, and workload.not-stopped (409) for a delete. Each before dispatch is recorded as refused."
+  ]
+}

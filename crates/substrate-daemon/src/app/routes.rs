@@ -31,6 +31,10 @@ use super::sessions::{
     pipe_session_attach, pipe_session_authority_mint, pipe_session_capabilities, pipe_session_get,
     pipe_session_lease_renew, pipe_session_retire, pipe_session_signal, pipe_session_start,
 };
+use super::workloads::{
+    workload_delete, workload_deploy, workload_get, workload_list, workload_logs, workload_start,
+    workload_stop,
+};
 use super::workspaces::{
     workspace_adopt, workspace_create, workspace_destroy, workspace_file_delete,
     workspace_file_edit_v2, workspace_file_patch_v2, workspace_file_read, workspace_file_read_v2,
@@ -106,6 +110,15 @@ fn router_for(app: Arc<App>, transport: SessionTransport) -> Router {
         .route("/v1/images/{digest}", get(image_get).delete(image_delete))
         .route("/v1/images/{digest}/chunks", post(image_chunk))
         .route("/v1/images/{digest}/complete", post(image_complete))
+        // ADR 0056: the workload family, under the `exec` scope of a hosted listener.
+        .route("/v1/workloads", get(workload_list).post(workload_deploy))
+        .route(
+            "/v1/workloads/{workload_id}",
+            get(workload_get).delete(workload_delete),
+        )
+        .route("/v1/workloads/{workload_id}/stop", post(workload_stop))
+        .route("/v1/workloads/{workload_id}/start", post(workload_start))
+        .route("/v1/workloads/{workload_id}/logs", get(workload_logs))
         .route("/v1/execs", post(exec_start))
         .route("/v1/execs/{exec_id}", get(exec_get).delete(exec_retire))
         .route("/v1/execs/{exec_id}/output", get(exec_output_get))

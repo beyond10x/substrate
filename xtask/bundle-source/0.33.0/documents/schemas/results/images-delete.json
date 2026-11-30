@@ -1,0 +1,6 @@
+{
+  "$id": "urn:b10x:substrate-wire:0.33.0:result:images-delete",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "images-delete operation result",
+  "$ref": "../resource.json#/$defs/image-absence"
+}

@@ -107,7 +107,7 @@ env:
   # Explicit, reviewable publication input. A successor bundle must move this pin in the same
   # change; deriving "largest directory" at release time would silently broaden what a tag ships.
   BUNDLE_IMAGE: ghcr.io/beyond10x/b10x-substrate-wire
-  BUNDLE_VERSION: 0.32.0
+  BUNDLE_VERSION: 0.33.0
   BUNDLE_LAYOUT: target/release-contract-bundle
   BINARY_TARGET: x86_64-unknown-linux-gnu
   BINARY_DIST: target/release-binaries
@@ -455,7 +455,7 @@ jobs:
             trailer="${lane%%:*}-lane"
             input_name="${lane#*:}_INPUT"
             input="${!input_name:-}"
-            if [ -z "${input//[[:space:]]/}" ] && ! printf '%s\n' "$message" | grep -q "^${trailer}:"; then
+            if [ -z "${input//[[:space:]]/}" ] && ! grep -q "^${trailer}:" <<<"$message"; then
               needed+=("$trailer")
             fi
           done
@@ -1736,8 +1736,10 @@ jobs:
               target/executor-image-under-test/substrate-executor
             docker rm "${container}" >/dev/null
             headers=$(readelf -lW target/executor-image-under-test/substrate-executor)
-            if ! printf '%s\n' "$headers" | grep -q '^Program Headers:' \
-              || printf '%s\n' "$headers" | grep -q INTERP; then
+            # Here-strings, not `printf | grep -q`: under pipefail a grep that matches and exits
+            # before printf's next write kills printf with SIGPIPE, and the pipeline fails.
+            if ! grep -q '^Program Headers:' <<<"$headers" \
+              || grep -q INTERP <<<"$headers"; then
               echo "refused: the substrate-executor in ${EXECUTOR_IMAGE}:${VERSION} is not a static executable." >&2
               return 1
             fi

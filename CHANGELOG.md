@@ -9,8 +9,26 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
+- Contract bundle `substrate-wire/0.33.0` (ADR 0056, first slice), which the daemon and the Rust
+  SDK advertise. It adds seven routes and keeps the 51 routes of `0.32.0`. It publishes workloads:
+  a long-lived run of one program from one image, confined exactly as an exec on the host driver
+  and supervised by the daemon until it is stopped. The routes are `workloads.deploy`
+  (`POST /v1/workloads`), `workloads.list`, `workloads.get`, `workloads.stop`, `workloads.start`,
+  `workloads.delete` and `workloads.logs`, under the `exec` scope of a hosted listener. A deploy
+  names `name`, `image: {digest}`, `argv`, `cwd`, `env` (kept in the daemon's store for a relaunch,
+  never answered), `restart` (`never` alone in this bundle), `limits` (`processes`,
+  `memory_bytes`, `cpu_millicores`, no timeout), `labels` and an aperture. A stop sends `SIGTERM`
+  to the run's cgroup and kills it after `WORKLOAD_STOP_GRACE_MS` (10000); the log read answers
+  the newest lines of a ring of `MAX_WORKLOAD_LOG_BYTES` (8 MiB). A workload does not survive its
+  daemon: after a restart the daemon removes every cgroup of a running workload, then relaunches
+  it as a new run with `last_exit.cause` `daemon-restart`. The optional fact
+  `workload.supervised` is published only where the exec confinement floor and a throwaway
+  image-view run were proved. Six refusals are published with a vector each: `workload.unserved`
+  (501), `workload.limit` (429), `workload.cpu-over-ceiling` (422), `workload.name-taken` (409),
+  `workload.not-found` (404) and `workload.not-stopped` (409). `cargo xtask check-bundle 0.33.0`
+  holds each to its wire constant and row (`xtask/src/bundle/workloads.rs`).
 - Contract bundle `substrate-wire/0.32.0` (ADR 0059), which the daemon and the Rust SDK
-  advertise. It adds no route and keeps the 51 routes of `0.31.0`. It publishes OCI images
+  advertised before `0.33.0`. It adds no route and keeps the 51 routes of `0.31.0`. It publishes OCI images
   received as blobs by digest: `images.create` takes the optional `kind` (`archive`, the default,
   or `oci`), an `oci` record is named by the digest of its manifest and its `size_bytes` is every
   blob summed, and `images.chunk` takes the optional `blob`, the digest of the config or a layer,

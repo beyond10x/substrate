@@ -846,6 +846,11 @@ cargo test -p b10x-substrate-daemon --test processes --locked -- --nocapture --t
 # `--image-store` on a private directory and puts a program `cc` links statically in the image.
 # Each delegated case prints its own `executed` line, or an `ABSENT (` line where `cc` builds no
 # static program or the open withheld `image.archive`.
+#
+# Workloads (ADR 0056): `runtime_clean_room_supervises_workloads` deploys on that image, kills its
+# daemon and starts a second on the same state. Each delegated case prints its own `executed`
+# line; `cargo test` kills nothing, so the function asserts its own elapsed time under 60 s and
+# prints `runtime workloads elapsed <ms>`, which is required here too.
 vectors_log="$(cargo test -p b10x-substrate-daemon --test runtime_vectors \
   -- --nocapture "$@" 2>&1)" || { printf '%s\n' "${vectors_log}" >&2; exit 1; }
 printf '%s\n' "${vectors_log}"
@@ -881,7 +886,65 @@ for line in \
   'runtime images oci zstd layer: executed' \
   'runtime images oci parent component: executed' \
   'runtime images oci layers exceeded: executed' \
-  'runtime images oci-many-layers: executed'; do
+  'runtime images oci-many-layers: executed' \
+  'runtime workloads fact: executed' \
+  'runtime workloads deploy runs: executed' \
+  'runtime workloads applied image: executed' \
+  'runtime workloads applied run counter: executed' \
+  'runtime workloads deploy events: executed' \
+  'runtime workloads deploy replayed: executed' \
+  'runtime workloads deploy replayed lists one: executed' \
+  'runtime workloads cgroup pids: executed' \
+  'runtime workloads cgroup memory: executed' \
+  'runtime workloads cgroup swap: executed' \
+  'runtime workloads cgroup cpu: executed' \
+  'runtime workloads logs stdout: executed' \
+  'runtime workloads logs stderr: executed' \
+  'runtime workloads name taken: executed' \
+  'runtime workloads delete while running: executed' \
+  'runtime workloads delete refused leaves it running: executed' \
+  'runtime workloads no egress: executed' \
+  'runtime workloads no nested user namespace: executed' \
+  'runtime workloads cleared environment: executed' \
+  'runtime workloads never exits: executed' \
+  'runtime workloads exit event: executed' \
+  'runtime workloads never exits nonzero: executed' \
+  'runtime workloads aperture reaches its endpoint: executed' \
+  'runtime workloads aperture connect succeeds: executed' \
+  'runtime workloads no aperture connects nowhere: executed' \
+  'runtime workloads no aperture reaches no endpoint: executed' \
+  'runtime workloads undeclared aperture refused: executed' \
+  'runtime workloads undeclared aperture recorded: executed' \
+  'runtime workloads never restarts nothing: executed' \
+  'runtime workloads stop: executed' \
+  'runtime workloads stop cause: executed' \
+  'runtime workloads stop leaves no cgroup: executed' \
+  'runtime workloads stop events: executed' \
+  'runtime workloads stop when stopped: executed' \
+  'runtime workloads start after stop: executed' \
+  'runtime workloads start counts: executed' \
+  'runtime workloads start new run: executed' \
+  'runtime workloads start when running: executed' \
+  'runtime workloads logs survive a run: executed' \
+  'runtime workloads list: executed' \
+  'runtime workloads get absent: executed' \
+  'runtime workloads delete: executed' \
+  'runtime workloads delete removes the record: executed' \
+  'runtime workloads delete ends the ring: executed' \
+  'runtime workloads delete event: executed' \
+  'runtime workloads relaunched after a daemon restart: executed' \
+  'runtime workloads relaunch removed the old cgroup: executed' \
+  'runtime workloads relaunch new run: executed' \
+  'runtime workloads relaunch new cgroup: executed' \
+  'runtime workloads relaunch counts: executed' \
+  'runtime workloads relaunch cause: executed' \
+  'runtime workloads relaunch one cgroup: executed' \
+  'runtime workloads relaunch runs: executed' \
+  'runtime workloads relaunch event cause: executed' \
+  'runtime workloads restart leaves a stopped workload: executed' \
+  'runtime workloads restart counts no stopped workload: executed' \
+  'runtime workloads restart leaves no cgroup of a stopped workload: executed' \
+  'runtime workloads elapsed '; do
   if ! grep -qF "${line}" <<<"${vectors_log}"; then
     echo "delegated-lane: runtime_vectors did not print '${line}'" >&2
     exit 1
