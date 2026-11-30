@@ -2,11 +2,13 @@
 format: aep.planning-md/3
 id: decision-blocker:who-picks-the-address-a-peer-dials
 kind: decision-blocker
-status: open
+status: cleared
 title: Nobody has decided who picks the address a peer dials, nor whether it is known before the peer starts
 relations:
 - blocks: story:a-port-reached-only-by-the-runs-it-allows
-revision: 1
+revision: 2
+transitions:
+- {from: "open", to: "cleared", at: "2026-11-30T13:46:38Z", actor: "human:operator", revision: 2}
 ---
 # Nobody has decided who picks the address a peer dials, nor whether it is known before the peer starts
 

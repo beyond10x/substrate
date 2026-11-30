@@ -2,14 +2,16 @@
 format: aep.planning-md/3
 id: architecture-decision-record:a-declared-port-is-reachable-only-from-the-runs-it-allows
 kind: architecture-decision-record
-status: proposed
+status: accepted
 title: A declared port of a run is reachable only from the runs its endpoint allows
 summary: 'Endpoint exposure peers: a listener in each peer network namespace relayed by the ADR 0057 helper into the target; nothing on the host; no-egress kept for both runs.'
 owner: substrate
 relations:
 - decides: story:a-port-reached-only-by-the-runs-it-allows
 - informed_by: story:inbound-endpoint-for-a-confined-exec
-revision: 1
+revision: 2
+transitions:
+- {from: "proposed", to: "accepted", at: "2026-11-30T13:46:38Z", actor: "human:operator", revision: 2, decided_on: {"recorded":{"approval":1}}}
 ---
 # A declared port of a run is reachable only from the runs its endpoint allows
 
