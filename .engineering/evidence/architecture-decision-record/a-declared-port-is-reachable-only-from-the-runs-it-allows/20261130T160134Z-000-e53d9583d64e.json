@@ -1,0 +1,13 @@
+{
+  "at": "2026-11-30T16:01:34Z",
+  "actor": "human:operator",
+  "artifact": "architecture-decision-record:a-declared-port-is-reachable-only-from-the-runs-it-allows",
+  "kind": "architecture-decision-record",
+  "revision": 3,
+  "change": {
+    "change": "evidence",
+    "kind": "artifact",
+    "source": "numbered ADR 0060, written 2026-11-30",
+    "reference": "adr/0060-a-declared-port-of-a-run-is-reachable-only-from-the-runs-its-endpoint-allows.md"
+  }
+}
