@@ -81,7 +81,7 @@ like any other directory. Send the segment as written: a client that removes dot
 `/files/` and gets 404. Every other file route refuses `.` with `workspace.path-escape`. A daemon
 that predates the root page answers that code too, and a client may then fall back to the tree.
 
-Release `0.29.0` advertises `substrate-wire/0.31.0` in `x-b10x-contract` and its inner
+Release `0.29.0` advertises `substrate-wire/0.32.0` in `x-b10x-contract` and its inner
 `bundle.json` SHA-256 in `x-b10x-contract-bundle-sha256`. The two headers are one claim. The signed
 outer OCI manifest has a different digest, because it identifies the distribution package and not
 the inner contract manifest.
@@ -90,7 +90,7 @@ the inner contract manifest.
 `/v1/sessions` in bundle `0.15.0`, and no `/v1/pipe-sessions` compatibility alias is served.
 
 Frozen compatibility declarations and route/schema details are in the
-[0.31.0 bundle](https://github.com/beyond10x/substrate/tree/0.29.0/contracts/substrate-wire/0.31.0).
+[0.32.0 bundle](https://github.com/beyond10x/substrate/tree/0.29.0/contracts/substrate-wire/0.32.0).
 See [system model and derivation](../concepts/model.md) for which artifacts are generated and
 [status](../status.md) for release maturity.
 
@@ -122,8 +122,8 @@ may limit which files its run executes, with `sandbox.exec_subpaths` and
 | Method | Path | Purpose |
 |---|---|---|
 | `POST` | `/v1/images` | create a receiving image by digest and size |
-| `POST` | `/v1/images/{digest}/chunks` | append one chunk at the received offset |
-| `POST` | `/v1/images/{digest}/complete` | verify the digest and unpack the archive |
+| `POST` | `/v1/images/{digest}/chunks` | append one chunk of a blob at that blob's received offset |
+| `POST` | `/v1/images/{digest}/complete` | verify the digests and unpack the archive or apply the layers |
 | `GET` | `/v1/images` | list the subject's images |
 | `GET` | `/v1/images/{digest}` | read one image |
 | `DELETE` | `/v1/images/{digest}` | delete an image none of your runs holds |
@@ -131,6 +131,11 @@ may limit which files its run executes, with `sandbox.exec_subpaths` and
 An image is a gzip-compressed tar named by the sha256 of its bytes. An exec or session start
 names one with `image`, and its run sees the image in place of the host's system paths. Served
 only where the machine publishes `image.archive`.
+
+With `kind: "oci"` on the create, the image is an OCI image named by the digest of its manifest.
+Its blobs are sent by digest: the manifest, then its config and each layer, each chunk naming its
+`blob`. The complete compares each blob with its descriptor and applies the layers in order.
+Served only where the machine also publishes `image.oci`.
 
 ## Sessions
 

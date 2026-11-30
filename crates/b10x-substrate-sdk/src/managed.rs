@@ -34,6 +34,7 @@ pub struct ManagedDaemonBuilder {
     temporary: bool,
     cgroup_root: Option<PathBuf>,
     bubblewrap: PathBuf,
+    image_store: Option<PathBuf>,
     event_retention: u64,
     startup_timeout: Duration,
     shutdown_grace: Duration,
@@ -49,6 +50,7 @@ impl Default for ManagedDaemonBuilder {
             temporary: false,
             cgroup_root: None,
             bubblewrap: PathBuf::from("/usr/bin/bwrap"),
+            image_store: None,
             event_retention: 10_000,
             startup_timeout: Duration::from_secs(10),
             shutdown_grace: Duration::from_secs(10),
@@ -98,6 +100,14 @@ impl ManagedDaemonBuilder {
 
     pub fn bubblewrap(mut self, path: impl Into<PathBuf>) -> Self {
         self.bubblewrap = path.into();
+        self
+    }
+
+    /// Serves images from the owner-private directory `path` (ADR 0055, `--image-store`): the
+    /// daemon publishes `image.archive`, and `image.oci` (ADR 0059), only once it proved a run on
+    /// an image there.
+    pub fn image_store(mut self, path: impl Into<PathBuf>) -> Self {
+        self.image_store = Some(path.into());
         self
     }
 
@@ -178,6 +188,11 @@ impl ManagedDaemonBuilder {
                 .transpose()?,
             bubblewrap: path_string(&self.bubblewrap)?,
             event_retention: self.event_retention,
+            image_store: self
+                .image_store
+                .as_ref()
+                .map(|path| path_string(path))
+                .transpose()?,
         };
         let mut command = match source {
             DaemonSource::External(binary) => {
@@ -203,6 +218,9 @@ impl ManagedDaemonBuilder {
                 }
                 if let Some(root) = &self.cgroup_root {
                     command.arg("--cgroup-root").arg(root);
+                }
+                if let Some(store) = &self.image_store {
+                    command.arg("--image-store").arg(store);
                 }
                 command
             }
@@ -435,6 +453,7 @@ pub async fn run_daemon_child_if_requested() -> Result<bool, SdkError> {
         config.cgroup_root = child.cgroup_root.map(PathBuf::from);
         config.bubblewrap = PathBuf::from(child.bubblewrap);
         config.event_retention = child.event_retention;
+        config.image_store = child.image_store.map(PathBuf::from);
         let serve = substrate_daemon::serve(config);
         tokio::pin!(serve);
         let mut stdin = tokio::io::stdin();

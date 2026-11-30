@@ -4,11 +4,13 @@ use std::time::Duration;
 
 use b10x_substrate_sdk::{
     AppliedWritableRoot, Client, ExecMeasurement, ExecutionPolicy, ExpectedFileState,
-    FileEditInput, FilePatchInput, LinePatchEdit, MAX_WRITABLE_ROOTS, ManagedDaemon,
+    FileEditInput, FilePatchInput, ImageState, LinePatchEdit, MAX_WRITABLE_ROOTS, ManagedDaemon,
     MetricsObservation, MetricsResourceKind, PipeFrame, PtyWindow, RefusalClass, SdkError,
     TextMatchPolicy, WritableHostRoot, WritableRoot,
 };
 
+#[path = "../../../test-support/image_archive.rs"]
+mod image_archive;
 #[path = "../../../test-support/readiness.rs"]
 mod readiness;
 #[path = "../../../test-support/unix_socket.rs"]
@@ -1211,6 +1213,191 @@ async fn delegated_working_directory_is_where_an_exec_and_a_session_start() {
     };
     assert_eq!(refusal.code, "exec.workdir-missing");
     eprintln!("sdk workdir delegated: executed");
+    managed.shutdown().await.expect("managed shutdown");
+}
+
+/// The image's `/etc/os-release`, which a run on it reads in place of the host's.
+const OCI_OS_RELEASE: &str = "ID=substrate-sdk-oci\n";
+
+fn sha256_digest(bytes: &[u8]) -> String {
+    use sha2::Digest as _;
+    use std::fmt::Write as _;
+    sha2::Sha256::digest(bytes)
+        .iter()
+        .fold("sha256:".to_owned(), |mut out, byte| {
+            let _ = write!(out, "{byte:02x}");
+            out
+        })
+}
+
+/// Writes an OCI image layout at `layout` (`oci-layout`, `index.json` naming one manifest, and
+/// `blobs/sha256/<hex>`) of one `tar+gzip` layer, returning the digest of its manifest.
+fn write_oci_layout(layout: &std::path::Path, layer: &[u8]) -> String {
+    let blobs = layout.join("blobs/sha256");
+    std::fs::create_dir_all(&blobs).expect("the blob directory");
+    let write = |bytes: &[u8]| {
+        let digest = sha256_digest(bytes);
+        std::fs::write(blobs.join(&digest["sha256:".len()..]), bytes).expect("a blob");
+        digest
+    };
+    let config = serde_json::to_vec(&serde_json::json!({
+        "architecture": "amd64",
+        "os": "linux",
+        "rootfs": { "type": "layers", "diff_ids": [] },
+    }))
+    .expect("the config");
+    let manifest = serde_json::to_vec(&serde_json::json!({
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.oci.image.manifest.v1+json",
+        "config": {
+            "mediaType": "application/vnd.oci.image.config.v1+json",
+            "digest": write(&config),
+            "size": config.len(),
+        },
+        "layers": [{
+            "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+            "digest": write(layer),
+            "size": layer.len(),
+        }],
+    }))
+    .expect("the manifest");
+    let digest = write(&manifest);
+    std::fs::write(
+        layout.join("oci-layout"),
+        br#"{"imageLayoutVersion":"1.0.0"}"#,
+    )
+    .expect("oci-layout");
+    let index = serde_json::to_vec(&serde_json::json!({
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.oci.image.index.v1+json",
+        "manifests": [{
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "digest": digest,
+            "size": manifest.len(),
+        }],
+    }))
+    .expect("the index");
+    std::fs::write(layout.join("index.json"), index).expect("index.json");
+    digest
+}
+
+/// ADR 0059, portable lane: without an image store no probe proves an OCI image, so
+/// `Machine::image_oci()` is false, and the upload of a layout is refused by the daemon's
+/// `image.archive-unserved` at `digest`, before any byte.
+#[tokio::test]
+async fn an_oci_image_is_unserved_by_name_without_the_fact() {
+    let data = unix_socket::tempdir("oci/substrate.sock");
+    let root = data.path().join("oci");
+    let mut managed = ManagedDaemon::builder()
+        .data_dir(&root)
+        .deployment("sdk_oci_unserved")
+        .external_binary(daemon_binary())
+        .startup_timeout(readiness::DAEMON_READINESS)
+        .start()
+        .await
+        .expect("managed daemon starts");
+    assert!(!managed.client().machine().image_oci());
+    let layout = data.path().join("layout");
+    let layer = image_archive::ImageTar::default()
+        .directory("etc")
+        .file("etc/os-release", 0o644, OCI_OS_RELEASE.as_bytes())
+        .gzip();
+    write_oci_layout(&layout, &layer);
+    let Err(SdkError::Refusal(refusal)) = managed.client().upload_oci_layout(&layout).await else {
+        panic!("an OCI image is refused where no image store was proved")
+    };
+    assert_eq!(refusal.class, RefusalClass::Unserved);
+    assert_eq!(refusal.code, "image.archive-unserved");
+    assert_eq!(refusal.address.as_deref(), Some("digest"));
+    managed.shutdown().await.expect("managed shutdown");
+}
+
+/// ADR 0059, delegated lane: the SDK uploads an OCI image layout and reads the record
+/// `available` under the digest of the manifest its `index.json` names; an exec built with
+/// `CommandBuilder::image` on it reads the image's `/etc/os-release`; a tar archive uploaded with
+/// the same client reads `available` under its sha256; and `Machine::image_oci()` is true.
+#[tokio::test]
+async fn delegated_oci_image_is_uploaded_from_its_layout_and_run() {
+    let Some(cgroup_root) = std::env::var_os("SUBSTRATE_VECTORS_CGROUP_ROOT") else {
+        eprintln!("delegated SDK OCI image lane absent: SUBSTRATE_VECTORS_CGROUP_ROOT is not set");
+        return;
+    };
+    let data = unix_socket::tempdir("delegated-oci/substrate.sock");
+    let root = data.path().join("delegated-oci");
+    let store = data.path().join("images");
+    std::fs::create_dir(&store).expect("the store directory");
+    std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o700))
+        .expect("an owner-private store");
+    let program = match image_archive::image_program(data.path()) {
+        Ok(program) => program,
+        Err(cause) => {
+            eprintln!("sdk oci image delegated: ABSENT ({cause})");
+            return;
+        }
+    };
+    let mut managed = ManagedDaemon::builder()
+        .data_dir(&root)
+        .deployment("sdk_oci_delegated")
+        .external_binary(daemon_binary())
+        .startup_timeout(readiness::DAEMON_READINESS)
+        .cgroup_root(&cgroup_root)
+        .image_store(&store)
+        .start()
+        .await
+        .expect("delegated managed daemon starts");
+    let client = managed.client().clone();
+    assert!(client.machine().image_oci(), "{:?}", client.machine().facts);
+
+    let layout = data.path().join("layout");
+    let layer = image_archive::ImageTar::default()
+        .directory("bin")
+        .file("bin/probe", 0o755, &program)
+        .directory("etc")
+        .file("etc/os-release", 0o644, OCI_OS_RELEASE.as_bytes())
+        .gzip();
+    let digest = write_oci_layout(&layout, &layer);
+    let image = client
+        .upload_oci_layout(&layout)
+        .await
+        .expect("the layout uploads");
+    assert_eq!(image.digest, digest);
+    assert_eq!(image.state, ImageState::Available);
+    let read = client.get_image(&digest).await.expect("the record reads");
+    assert_eq!(read.state, ImageState::Available);
+
+    let workspace = client
+        .workspace()
+        .empty()
+        .create()
+        .await
+        .expect("workspace create");
+    let output = workspace
+        .command("/bin/probe")
+        .args(["cat", "/etc/os-release"])
+        .policy(writable_policy())
+        .image(&digest)
+        .run()
+        .await
+        .expect("an exec on the image runs");
+    assert_eq!(
+        output.exec.exit.as_ref().and_then(|exit| exit.code),
+        Some(0),
+        "{:?}",
+        output.exec
+    );
+    assert_eq!(output.stdout, OCI_OS_RELEASE.as_bytes());
+
+    let archive = image_archive::ImageTar::default()
+        .directory("etc")
+        .file("etc/os-release", 0o644, b"ID=substrate-sdk-archive\n")
+        .gzip();
+    let uploaded = client
+        .upload_image_archive(&archive)
+        .await
+        .expect("the archive uploads");
+    assert_eq!(uploaded.digest, sha256_digest(&archive));
+    assert_eq!(uploaded.state, ImageState::Available);
+    eprintln!("sdk oci image delegated: executed");
     managed.shutdown().await.expect("managed shutdown");
 }
 

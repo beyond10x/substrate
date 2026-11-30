@@ -15,9 +15,9 @@ pub const API_VERSION: &str = "v1";
 ///
 /// This is the SHA-256 of the inner immutable `bundle.json`, not the outer OCI manifest digest.
 /// Moving either member is an explicit coordinated promotion (Atlas ADR 0019).
-pub const ADVERTISED_CONTRACT_BUNDLE: &str = "substrate-wire/0.31.0";
+pub const ADVERTISED_CONTRACT_BUNDLE: &str = "substrate-wire/0.32.0";
 pub const ADVERTISED_CONTRACT_BUNDLE_SHA256: &str =
-    "efe0610717191a087bda92b4123bfe08a5a3d3f6e1d880eb573a6228d5c7c993";
+    "4b5de1da76d32245ce5ecca284745e570160d1a91d4ef89394456ff0002e6988";
 pub const MAX_FILE_BYTES: u64 = 1_048_576;
 /// Most characters of `old_text` and `new_text` in a v2 file edit and of `text` in a line-patch
 /// edit: the `maxLength` their input schemas publish, which JSON Schema counts in characters, not
@@ -259,8 +259,29 @@ pub const IMAGE_EXEC_LISTS_UNSERVED: &str = "image.exec-lists-unserved";
 /// A start on an image whose tree has more than [`MAX_IMAGE_VIEW_ENTRIES`] top-level entries, each
 /// of which the run's view binds by its own descriptor.
 pub const IMAGE_VIEW_ENTRIES_EXCEEDED: &str = "image.view-entries-exceeded";
+/// A create of `kind: "oci"` on a host that did not prove an OCI image unpacks and a run reads a
+/// file of it, so no OCI image is received (ADR 0059 decision 9).
+pub const IMAGE_OCI_UNSERVED: &str = "image.oci-unserved";
+/// The manifest of an OCI image is an image index or a manifest list: the caller selects the
+/// platform (ADR 0059 decision 2).
+pub const IMAGE_INDEX_UNSERVED: &str = "image.index-unserved";
+/// A layer of an OCI image whose media type is neither `tar` nor `tar+gzip` (ADR 0059 decision
+/// 4).
+pub const IMAGE_LAYER_MEDIA_TYPE_UNSERVED: &str = "image.layer-media-type-unserved";
+/// A manifest naming more than [`MAX_IMAGE_LAYERS`] layers, or a chunk that opens a blob past its
+/// record's count: one for an archive, [`MAX_IMAGE_BLOBS`] for an OCI image (ADR 0059 decision
+/// 4).
+pub const IMAGE_LAYERS_EXCEEDED: &str = "image.layers-exceeded";
 /// The capability fact of ADR 0055 decision 8.
 pub const IMAGE_ARCHIVE_FACT: &str = "image.archive";
+/// The capability fact of ADR 0059 decision 9: a throwaway OCI image was unpacked and a run read
+/// a file of it.
+pub const IMAGE_OCI_FACT: &str = "image.oci";
+/// The most layers one OCI image has (ADR 0059 decision 4).
+pub const MAX_IMAGE_LAYERS: u64 = 128;
+/// The most blobs one OCI upload stages: the manifest, the config and [`MAX_IMAGE_LAYERS`]
+/// layers.
+pub const MAX_IMAGE_BLOBS: u64 = MAX_IMAGE_LAYERS + 2;
 /// What every image digest begins with; 64 lower-case hex digits follow.
 pub const IMAGE_DIGEST_PREFIX: &str = "sha256:";
 /// The most archive bytes one `images.chunk` carries, before base64: the figure of
@@ -2851,8 +2872,9 @@ fn root_name_unchecked<'de, D: serde::Deserializer<'de>>(
 mod image_types;
 pub use image_types::{
     IMAGE_REFUSALS, Image, ImageAbsence, ImageArchiveFacts, ImageChunkInput, ImageChunkResult,
-    ImageCreateInput, ImageList, ImageRef, ImageRefusal, ImageState, image_digest_mismatch_message,
-    image_refusal, valid_image_digest,
+    ImageCreateInput, ImageKind, ImageList, ImageRef, ImageRefusal, ImageState, OCI_IMAGE_REFUSALS,
+    image_blob_digest_mismatch_message, image_blob_size_mismatch_message,
+    image_digest_mismatch_message, image_refusal, valid_image_digest,
 };
 
 // The root-name set and the workspace origin are generated from spec/workspaces, not transcribed
@@ -4951,6 +4973,14 @@ pub struct CapabilityFacts {
         skip_serializing_if = "Option::is_none"
     )]
     pub image_archive: Option<ImageArchiveFacts>,
+    /// Whether this daemon receives an OCI image as blobs by digest and unpacks it ([`IMAGE_OCI_FACT`],
+    /// ADR 0059 decision 9, bundle `0.32.0`).
+    ///
+    /// Published **only** beside `image.archive`, after a throwaway OCI image was unpacked and a run
+    /// read a file of it; absent otherwise, which refuses a create with `kind: "oci"`
+    /// `image.oci-unserved` (invariant 3).
+    #[serde(rename = "image.oci", default, skip_serializing_if = "Option::is_none")]
+    pub image_oci: Option<bool>,
 }
 
 /// The value `operation.result-max-json-bytes` reads with from a machine that does not state it.
@@ -5027,6 +5057,7 @@ impl Default for CapabilityFacts {
             snapshot_provenance_events: None,
             process_host: None,
             image_archive: None,
+            image_oci: None,
         }
     }
 }
@@ -7328,8 +7359,8 @@ mod tests {
         let version = ADVERTISED_CONTRACT_BUNDLE
             .strip_prefix("substrate-wire/")
             .expect("advertised contract prefix");
-        assert_eq!(version, "0.31.0", "the reviewed promotion target moved");
-        let bytes = include_bytes!("../../../contracts/substrate-wire/0.31.0/bundle.json");
+        assert_eq!(version, "0.32.0", "the reviewed promotion target moved");
+        let bytes = include_bytes!("../../../contracts/substrate-wire/0.32.0/bundle.json");
         assert_eq!(
             hex::encode(Sha256::digest(bytes)),
             ADVERTISED_CONTRACT_BUNDLE_SHA256

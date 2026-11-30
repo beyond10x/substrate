@@ -633,6 +633,7 @@ substrate-wire/src/lib.rs: struct CapabilityFacts > #[serde(rename = "sessions.u
 substrate-wire/src/lib.rs: struct CapabilityFacts > #[serde(rename = "snapshot.provenance-events", skip_serializing_if = "Option::is_none")] pub snapshot_provenance_events: Option<u64>,
 substrate-wire/src/lib.rs: struct CapabilityFacts > #[serde(rename = "process.host", default, skip_serializing_if = "Option::is_none")] pub process_host: Option<bool>,
 substrate-wire/src/lib.rs: struct CapabilityFacts > #[serde(rename = "image.archive", default, skip_serializing_if = "Option::is_none")] pub image_archive: Option<ImageArchiveFacts>,
+substrate-wire/src/lib.rs: struct CapabilityFacts > #[serde(rename = "image.oci", default, skip_serializing_if = "Option::is_none")] pub image_oci: Option<bool>,
 substrate-wire/src/lib.rs: impl Default for CapabilityFacts
 substrate-wire/src/lib.rs: impl CapabilityFacts > pub const fn serves_family(&self, family: ConfinementFamily) -> bool
 substrate-wire/src/lib.rs: impl CapabilityFacts > pub const fn proves(&self, property: ConfinementProperty) -> bool

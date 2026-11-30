@@ -30,8 +30,8 @@ use base64::Engine as _;
 use parking_lot::Mutex as ParkingMutex;
 use substrate_store::{ImageRecord, ImageUsage, Scope};
 use substrate_wire::{
-    EmptyInput, Image, ImageAbsence, ImageChunkInput, ImageCreateInput, ImageList, ImageState,
-    Success,
+    EmptyInput, Image, ImageAbsence, ImageChunkInput, ImageCreateInput, ImageKind, ImageList,
+    ImageState, Success,
 };
 use tokio::sync::{Mutex, OwnedMutexGuard};
 use ulid::Ulid;
@@ -159,6 +159,33 @@ impl ImageTrees {
 /// The `image.archive` fact of the snapshot this request reads, if the driver proved the store.
 fn archive_fact(app: &App) -> Option<substrate_wire::ImageArchiveFacts> {
     app.driver.machine().facts.image_archive
+}
+
+/// Whether the snapshot this request reads states the `image.oci` fact (ADR 0059 decision 9).
+fn oci_fact(app: &App) -> bool {
+    app.driver.machine().facts.image_oci == Some(true)
+}
+
+/// The prefix of the driver's key for an upload of an OCI image; an archive's key begins
+/// `upl_`. The record names the key while it is `receiving`, so the key carries the kind and the
+/// record's columns stay those of `0.31.0`.
+const OCI_UPLOAD_PREFIX: &str = "oci_";
+
+/// A fresh key for an upload of `kind`.
+fn upload_key(kind: ImageKind) -> String {
+    match kind {
+        ImageKind::Archive => format!("upl_{}", Ulid::generate()),
+        ImageKind::Oci => format!("{OCI_UPLOAD_PREFIX}{}", Ulid::generate()),
+    }
+}
+
+/// The kind of the upload a record names by its key.
+fn upload_kind(upload: &str) -> ImageKind {
+    if upload.starts_with(OCI_UPLOAD_PREFIX) {
+        ImageKind::Oci
+    } else {
+        ImageKind::Archive
+    }
 }
 
 /// Whether the store has room for one record of the subject charged `charge` bytes beside the
@@ -300,6 +327,7 @@ pub(super) async fn image_create(
     let op = mutation.op.clone();
     let digest = mutation.input.digest.clone();
     let size_bytes = mutation.input.size_bytes;
+    let kind = mutation.input.kind.unwrap_or_default();
     let refusal = if !substrate_wire::valid_image_digest(&digest) {
         Some(image_failure(
             &request_id,
@@ -318,6 +346,14 @@ pub(super) async fn image_create(
                 substrate_wire::IMAGE_ARCHIVE_UNSERVED,
                 None,
                 "digest",
+            )),
+            // ADR 0059 decision 9: an OCI image only where its run was proved, before any byte.
+            Some(_) if kind == ImageKind::Oci && !oci_fact(&app) => Some(image_failure(
+                &request_id,
+                Some(&op),
+                substrate_wire::IMAGE_OCI_UNSERVED,
+                None,
+                "kind",
             )),
             Some(fact) if size_bytes > fact.max_archive_bytes => Some(image_failure(
                 &request_id,
@@ -439,8 +475,8 @@ pub(super) async fn image_create(
     {
         return response;
     }
-    let upload = format!("upl_{}", Ulid::generate());
-    if let Err(error) = app.driver.image_upload_begin(&upload).await {
+    let upload = upload_key(kind);
+    if let Err(error) = app.driver.image_upload_begin(&upload, kind).await {
         return finish_driver_error(&app, &scope, &request_id, &op, None, &error).await;
     }
     let record = ImageRecord {
@@ -506,8 +542,22 @@ pub(super) async fn image_chunk(
     let op = mutation.op.clone();
     let offset = mutation.input.offset;
     let content = base64::engine::general_purpose::STANDARD.decode(&mutation.input.content);
+    // The record's own digest names its own blob, as an absent `blob` does (ADR 0059 decision 3).
+    let blob = mutation.input.blob.clone().filter(|blob| *blob != digest);
     let refusal = if substrate_wire::valid_image_digest(&digest) {
         match content.as_ref() {
+            _ if blob
+                .as_deref()
+                .is_some_and(|blob| !substrate_wire::valid_image_digest(blob)) =>
+            {
+                Some(image_failure(
+                    &request_id,
+                    Some(&op),
+                    substrate_wire::IMAGE_DIGEST_INVALID,
+                    None,
+                    "blob",
+                ))
+            }
             Err(_) => Some(schema_invalid(&request_id, Some(&op), "content")),
             Ok(bytes)
                 if bytes.is_empty()
@@ -554,13 +604,21 @@ pub(super) async fn image_chunk(
         Ok(value) => value,
         Err(error) => return store_failure(&request_id, Some(&op), &error),
     };
+    // An archive is one blob, and its offset is the record's; each blob of an OCI image counts
+    // its own bytes, which the driver holds.
+    let archive = existing
+        .as_ref()
+        .and_then(|record| record.upload.as_deref())
+        .is_none_or(|upload| upload_kind(upload) == ImageKind::Archive);
     let refusal = match existing.as_ref() {
         None => Some((substrate_wire::IMAGE_NOT_FOUND, "digest")),
-        Some(record)
-            if record.image.state != ImageState::Receiving
-                || record.upload.is_none()
-                || record.image.received_bytes != offset =>
-        {
+        Some(record) if record.image.state != ImageState::Receiving || record.upload.is_none() => {
+            Some((substrate_wire::IMAGE_CHUNK_OUT_OF_ORDER, "offset"))
+        }
+        Some(_) if archive && blob.is_some() => {
+            Some((substrate_wire::IMAGE_LAYERS_EXCEEDED, "blob"))
+        }
+        Some(record) if archive && record.image.received_bytes != offset => {
             Some((substrate_wire::IMAGE_CHUNK_OUT_OF_ORDER, "offset"))
         }
         Some(record) if record.image.size_bytes - record.image.received_bytes < length => {
@@ -601,7 +659,7 @@ pub(super) async fn image_chunk(
     }
     match app
         .driver
-        .image_upload_append(&upload, offset, &bytes)
+        .image_upload_append(&upload, blob.as_deref(), offset, &bytes)
         .await
     {
         Ok(received) => {
@@ -629,8 +687,12 @@ pub(super) async fn image_chunk(
                 },
             )
         }
-        // The driver and the record disagree on the offset: the upload is kept as it is.
-        Err(error) if error.class == substrate_host::DriverErrorClass::Conflict => {
+        // The driver and the record disagree on the offset, or the chunk would open a blob past
+        // the record's count: refused before any byte, so the upload is kept as it is.
+        Err(error)
+            if error.class == substrate_host::DriverErrorClass::Conflict
+                || error.code == substrate_wire::IMAGE_LAYERS_EXCEEDED =>
+        {
             finish_driver_error(&app, &scope, &request_id, &op, None, &error).await
         }
         // Any other failed append ended the upload, so the record goes with it.

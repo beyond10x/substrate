@@ -7,10 +7,10 @@ use std::path::{Path, PathBuf};
 
 use sha2::Digest as _;
 
-use super::test_archive::{Header, Tar, digest, gzip};
+use super::test_archive::{GZIP_LAYER, Header, OciImage, TAR_LAYER, Tar, digest, gzip};
 use super::{
-    EntryRefusal, ImageBound, ImageError, ImageLimits, ImageStore, MAX_IMAGE_DIRECTORY_PATH_BYTES,
-    MAX_IMAGE_LINK_TARGET_BYTES, MAX_IMAGE_PATH_BYTES, RefusedKind,
+    EntryRefusal, ImageBound, ImageError, ImageKind, ImageLimits, ImageStore,
+    MAX_IMAGE_DIRECTORY_PATH_BYTES, MAX_IMAGE_LINK_TARGET_BYTES, MAX_IMAGE_PATH_BYTES, RefusedKind,
 };
 
 /// A directory holding the store and, beside it, files no unpack may touch.
@@ -214,7 +214,10 @@ fn a_wrong_digest_is_refused_with_the_observed_digest_and_leaves_nothing() {
         .create(&other, archive.as_slice())
         .expect_err("refused");
     match &error {
-        ImageError::DigestMismatch { observed } => assert_eq!(observed, &digest(&archive)),
+        ImageError::DigestMismatch { observed, blob } => {
+            assert_eq!(observed, &digest(&archive));
+            assert_eq!(blob, &None);
+        }
         other => panic!("not a digest mismatch: {other}"),
     }
     assert_eq!(error.code(), "image.digest-mismatch");
@@ -1026,5 +1029,417 @@ fn the_published_trees_are_listed_in_digest_order_up_to_the_limit() {
     assert_eq!(
         fixture.store.trees(8).expect("listed"),
         [digests[0].clone(), digests[2].clone()]
+    );
+}
+
+// OCI images (ADR 0059 decisions 2 to 4): blobs by digest staged under one upload, the manifest
+// compared and parsed at the complete, the layers applied in order with their whiteouts.
+
+impl Fixture {
+    /// The files staged under every upload in progress.
+    fn staged_files(&self) -> usize {
+        std::fs::read_dir(self.store_path().join("staging"))
+            .expect("staging")
+            .map(|upload| {
+                std::fs::read_dir(upload.expect("upload").path())
+                    .expect("an upload's directory")
+                    .count()
+            })
+            .sum()
+    }
+
+    /// Uploads `image` blob by blob, the manifest first, as the SDK sends it, and completes it
+    /// against its manifest digest and summed size.
+    fn create_oci(&self, image: &OciImage) -> Result<super::ImageTree, ImageError> {
+        let mut upload = self.store.upload_kind(ImageKind::Oci).expect("upload");
+        upload
+            .append_blob(None, 0, &image.manifest)
+            .expect("manifest");
+        for (blob, bytes) in image.blobs() {
+            upload.append_blob(Some(&blob), 0, &bytes).expect("blob");
+        }
+        upload.complete(&image.digest(), image.size())
+    }
+
+    /// [`Self::create_oci`] refused: nothing published, staged or changed outside the store.
+    fn refused_oci(&self, image: &OciImage) -> ImageError {
+        let before = self.outside();
+        let error = self.create_oci(image).expect_err("refused");
+        assert!(
+            self.published().is_empty(),
+            "published {:?}",
+            self.published()
+        );
+        self.staging_and_trash_are_empty();
+        assert_eq!(self.outside(), before, "a path outside the store changed");
+        error
+    }
+}
+
+/// A lower layer of an OS release, a file to white out and a directory to make opaque.
+fn lower_layer() -> Vec<u8> {
+    let mut tar = Tar::default();
+    tar.directory("etc/", 0o755)
+        .file("etc/os-release", 0o644, b"ID=lower\n")
+        .file("etc/removed", 0o644, b"gone\n")
+        .directory("opt/", 0o755)
+        .file("opt/lower", 0o644, b"lower\n")
+        .directory("opt/sub/", 0o755)
+        .file("opt/sub/deep", 0o644, b"deep\n")
+        .directory("var/", 0o755)
+        .file("var/kept", 0o644, b"kept\n");
+    tar.gzip()
+}
+
+/// An upper layer that whites out `/etc/removed`, makes `/opt` opaque and replaces
+/// `/etc/os-release`.
+fn upper_layer() -> Vec<u8> {
+    let mut tar = Tar::default();
+    tar.directory("etc/", 0o755)
+        .file("etc/.wh.removed", 0o644, b"")
+        .file("etc/os-release", 0o644, b"ID=upper\n")
+        .directory("opt/", 0o755)
+        .file("opt/.wh..wh..opq", 0o644, b"")
+        .file("opt/upper", 0o644, b"upper\n");
+    tar.finish()
+}
+
+fn layered_image() -> OciImage {
+    OciImage::new(vec![
+        (GZIP_LAYER, lower_layer()),
+        (TAR_LAYER, upper_layer()),
+    ])
+}
+
+fn names_of(directory: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(directory)
+        .expect("directory")
+        .map(|entry| {
+            entry
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn two_layers_apply_in_order_with_their_whiteouts_into_one_tree_of_the_manifest_digest() {
+    let fixture = Fixture::new();
+    let image = layered_image();
+    let tree = fixture.create_oci(&image).expect("created");
+    assert_eq!(tree.digest, image.digest());
+    assert_eq!(tree.archive_bytes, image.size());
+    let root = fixture.tree(&image.digest());
+    assert_eq!(
+        std::fs::read(root.join("etc/os-release")).expect("os-release"),
+        b"ID=upper\n"
+    );
+    assert_eq!(names_of(&root.join("etc")), ["os-release"]);
+    assert_eq!(names_of(&root.join("opt")), ["upper"]);
+    assert_eq!(names_of(&root.join("var")), ["kept"]);
+    assert_eq!(names_of(&root), ["etc", "opt", "var"]);
+    let mode = std::fs::metadata(root.join("opt")).expect("opt").mode() & 0o7777;
+    assert_eq!(mode, 0o555, "a merged directory is read-only");
+    // Every staged blob is gone once the tree is published (ADR 0059, Q4 A).
+    fixture.staging_and_trash_are_empty();
+}
+
+#[test]
+fn an_oci_upload_takes_at_most_130_blobs_and_an_archive_upload_one() {
+    assert_eq!(substrate_wire::MAX_IMAGE_BLOBS, 130);
+    let fixture = Fixture::new();
+    let mut upload = fixture.store.upload_kind(ImageKind::Oci).expect("upload");
+    upload.append_blob(None, 0, b"m").expect("the manifest");
+    for index in 1..130_u64 {
+        let blob = format!("sha256:{index:064x}");
+        upload
+            .append_blob(Some(&blob), 0, b"b")
+            .unwrap_or_else(|error| panic!("blob {index}: {error}"));
+    }
+    assert_eq!(fixture.staged_files(), 130);
+    let past = format!("sha256:{:064x}", 130);
+    let error = upload
+        .append_blob(Some(&past), 0, b"b")
+        .expect_err("the 131st blob");
+    assert_eq!(error.code(), "image.layers-exceeded", "{error}");
+    assert_eq!(
+        fixture.staged_files(),
+        130,
+        "the refused chunk staged no file"
+    );
+    // A blob already open still takes its next chunk.
+    let open = format!("sha256:{:064x}", 7);
+    assert_eq!(
+        upload.append_blob(Some(&open), 1, b"c").expect("open blob"),
+        131
+    );
+    drop(upload);
+
+    let mut archive = fixture.store.upload().expect("upload");
+    archive.append_blob(None, 0, b"a").expect("the archive");
+    let second = format!("sha256:{:064x}", 1);
+    let error = archive
+        .append_blob(Some(&second), 0, b"b")
+        .expect_err("a second blob of an archive");
+    assert_eq!(error.code(), "image.layers-exceeded", "{error}");
+    assert_eq!(
+        fixture.staged_files(),
+        1,
+        "the refused chunk staged no file"
+    );
+    let error = archive
+        .append_blob(None, 0, b"x")
+        .expect_err("offset 0 again");
+    assert_eq!(error.code(), "image.chunk-out-of-order", "{error}");
+}
+
+#[test]
+fn a_blob_whose_size_is_not_its_descriptors_is_a_size_mismatch_and_leaves_nothing() {
+    let fixture = Fixture::new();
+    let layer = lower_layer();
+    let image = OciImage::new(vec![(GZIP_LAYER, layer.clone())]);
+    let config_digest = digest(&image.config);
+    let layer_digest = digest(&layer);
+
+    // The total equals `size_bytes`: the config one byte long, the layer one byte short.
+    let mut upload = fixture.store.upload_kind(ImageKind::Oci).expect("upload");
+    upload
+        .append_blob(None, 0, &image.manifest)
+        .expect("manifest");
+    let mut long_config = image.config.clone();
+    long_config.push(b' ');
+    upload
+        .append_blob(Some(&config_digest), 0, &long_config)
+        .expect("config");
+    upload
+        .append_blob(Some(&layer_digest), 0, &layer[..layer.len() - 1])
+        .expect("layer");
+    let error = upload
+        .complete(&image.digest(), image.size())
+        .expect_err("a blob off its descriptor's size");
+    match &error {
+        ImageError::SizeMismatch {
+            expected,
+            received,
+            blob,
+        } => {
+            assert_eq!(blob.as_deref(), Some(config_digest.as_str()));
+            assert_eq!(*expected, image.config.len() as u64);
+            assert_eq!(*received, image.config.len() as u64 + 1);
+        }
+        other => panic!("not a size mismatch: {other}"),
+    }
+    let text = error.to_string();
+    assert!(text.contains(&config_digest), "{text}");
+    assert!(fixture.published().is_empty());
+    fixture.staging_and_trash_are_empty();
+
+    // The layer never sent: its bytes went under a blob the manifest does not name.
+    let mut upload = fixture.store.upload_kind(ImageKind::Oci).expect("upload");
+    upload
+        .append_blob(None, 0, &image.manifest)
+        .expect("manifest");
+    upload
+        .append_blob(Some(&config_digest), 0, &image.config)
+        .expect("config");
+    let unnamed = format!("sha256:{}", "e".repeat(64));
+    upload
+        .append_blob(Some(&unnamed), 0, &layer)
+        .expect("unnamed");
+    let error = upload
+        .complete(&image.digest(), image.size())
+        .expect_err("a layer never sent");
+    match &error {
+        ImageError::SizeMismatch {
+            expected,
+            received,
+            blob,
+        } => {
+            assert_eq!(blob.as_deref(), Some(layer_digest.as_str()));
+            assert_eq!(*expected, layer.len() as u64);
+            assert_eq!(*received, 0);
+        }
+        other => panic!("not a size mismatch: {other}"),
+    }
+    assert_eq!(error.code(), "image.size-mismatch");
+    assert!(fixture.published().is_empty());
+    fixture.staging_and_trash_are_empty();
+}
+
+#[test]
+fn a_layer_of_other_bytes_is_a_digest_mismatch_naming_what_was_observed() {
+    let fixture = Fixture::new();
+    let layer = lower_layer();
+    let image = OciImage::new(vec![(GZIP_LAYER, layer.clone())]);
+    let mut upload = fixture.store.upload_kind(ImageKind::Oci).expect("upload");
+    upload
+        .append_blob(None, 0, &image.manifest)
+        .expect("manifest");
+    upload
+        .append_blob(Some(&digest(&image.config)), 0, &image.config)
+        .expect("config");
+    let mut other = layer.clone();
+    let last = other.len() - 1;
+    other[last] ^= 0xff;
+    upload
+        .append_blob(Some(&digest(&layer)), 0, &other)
+        .expect("layer");
+    let error = upload
+        .complete(&image.digest(), image.size())
+        .expect_err("other bytes");
+    match &error {
+        ImageError::DigestMismatch { observed, blob } => {
+            assert_eq!(observed, &digest(&other));
+            assert_eq!(blob.as_deref(), Some(digest(&layer).as_str()));
+        }
+        other => panic!("not a digest mismatch: {other}"),
+    }
+    assert!(fixture.published().is_empty());
+    fixture.staging_and_trash_are_empty();
+}
+
+#[test]
+fn an_index_a_zstd_layer_and_129_layers_are_refused_by_name_before_any_layer_is_read() {
+    let fixture = Fixture::new();
+    // An image index in place of a manifest.
+    let mut index = OciImage::new(vec![(GZIP_LAYER, lower_layer())]);
+    index.manifest = serde_json::to_vec(&serde_json::json!({
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.oci.image.index.v1+json",
+        "manifests": [],
+    }))
+    .expect("index");
+    assert_eq!(fixture.refused_oci(&index).code(), "image.index-unserved");
+
+    let zstd = OciImage::new(vec![(
+        "application/vnd.oci.image.layer.v1.tar+zstd",
+        lower_layer(),
+    )]);
+    let error = fixture.refused_oci(&zstd);
+    assert_eq!(error.code(), "image.layer-media-type-unserved");
+    assert!(error.to_string().contains("tar+zstd"), "{error}");
+
+    // A manifest naming 129 layers, sent with one layer blob whose bytes are not its
+    // descriptor's: the count is refused before any layer blob is compared.
+    let layers: Vec<(&str, Vec<u8>)> = (0..129)
+        .map(|index| {
+            let mut tar = Tar::default();
+            tar.file(&format!("layer-{index}"), 0o644, b"x");
+            (GZIP_LAYER, tar.gzip())
+        })
+        .collect();
+    let many = OciImage::new(layers);
+    let other = b"not the descriptor's bytes".to_vec();
+    let mut upload = fixture.store.upload_kind(ImageKind::Oci).expect("upload");
+    upload
+        .append_blob(None, 0, &many.manifest)
+        .expect("manifest");
+    upload
+        .append_blob(Some(&digest(&many.layers[3].1)), 0, &other)
+        .expect("one layer");
+    let size = (many.manifest.len() + other.len()) as u64;
+    let error = upload
+        .complete(&many.digest(), size)
+        .expect_err("129 layers");
+    assert_eq!(error.code(), "image.layers-exceeded", "{error}");
+    assert!(fixture.published().is_empty());
+    fixture.staging_and_trash_are_empty();
+}
+
+#[test]
+fn a_layer_entry_with_a_parent_component_is_refused_naming_it() {
+    let fixture = Fixture::new();
+    let mut tar = Tar::default();
+    tar.file("../escape", 0o644, b"x");
+    let image = OciImage::new(vec![(GZIP_LAYER, lower_layer()), (GZIP_LAYER, tar.gzip())]);
+    let error = fixture.refused_oci(&image);
+    assert_eq!(error.code(), "image.entry-refused");
+    assert!(error.to_string().contains("../escape"), "{error}");
+    assert!(!fixture.outer.path().join("escape").exists());
+}
+
+#[test]
+fn a_whiteout_after_an_entry_of_its_own_layer_and_a_malformed_one_are_refused() {
+    let fixture = Fixture::new();
+    let mut late = Tar::default();
+    late.file("etc/removed", 0o644, b"again\n")
+        .file("etc/.wh.removed", 0o644, b"");
+    let image = OciImage::new(vec![
+        (GZIP_LAYER, lower_layer()),
+        (TAR_LAYER, late.finish()),
+    ]);
+    assert_eq!(
+        refusal(&fixture.refused_oci(&image)),
+        EntryRefusal::WhiteoutAfterEntry
+    );
+
+    let mut opaque = Tar::default();
+    opaque
+        .file("opt/fresh", 0o644, b"fresh\n")
+        .file("opt/.wh..wh..opq", 0o644, b"");
+    let image = OciImage::new(vec![
+        (GZIP_LAYER, lower_layer()),
+        (TAR_LAYER, opaque.finish()),
+    ]);
+    assert_eq!(
+        refusal(&fixture.refused_oci(&image)),
+        EntryRefusal::WhiteoutAfterEntry
+    );
+
+    for name in ["etc/.wh.", "etc/.wh..wh.plnk", "etc/.wh..."] {
+        let mut malformed = Tar::default();
+        malformed.file(name, 0o644, b"");
+        let image = OciImage::new(vec![
+            (GZIP_LAYER, lower_layer()),
+            (TAR_LAYER, malformed.finish()),
+        ]);
+        let error = fixture.refused_oci(&image);
+        assert_eq!(error.code(), "image.entry-refused", "{name}: {error}");
+    }
+}
+
+#[test]
+fn an_upper_layer_replaces_a_lower_entry_of_another_kind_and_refuses_one_named_twice() {
+    let fixture = Fixture::new();
+    let mut upper = Tar::default();
+    // `opt/sub` was a directory below; `var/kept` a file.
+    upper
+        .file("opt/sub", 0o644, b"now a file\n")
+        .directory("var/kept/", 0o755)
+        .symlink("etc/os-release", "../usr/lib/os-release");
+    let image = OciImage::new(vec![
+        (GZIP_LAYER, lower_layer()),
+        (TAR_LAYER, upper.finish()),
+    ]);
+    fixture.create_oci(&image).expect("created");
+    let root = fixture.tree(&image.digest());
+    assert_eq!(
+        std::fs::read(root.join("opt/sub")).expect("file"),
+        b"now a file\n"
+    );
+    assert!(root.join("var/kept").is_dir());
+    assert!(
+        std::fs::symlink_metadata(root.join("etc/os-release"))
+            .expect("link")
+            .file_type()
+            .is_symlink()
+    );
+
+    let fixture = Fixture::new();
+    let mut twice = Tar::default();
+    twice
+        .file("etc/os-release", 0o644, b"one\n")
+        .file("etc/os-release", 0o644, b"two\n");
+    let image = OciImage::new(vec![
+        (GZIP_LAYER, lower_layer()),
+        (TAR_LAYER, twice.finish()),
+    ]);
+    assert_eq!(
+        refusal(&fixture.refused_oci(&image)),
+        EntryRefusal::Duplicate
     );
 }

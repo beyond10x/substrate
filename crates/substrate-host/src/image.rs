@@ -19,6 +19,7 @@
 //! store through the `Driver` port (`image_port`), and the fact `image.archive` is published
 //! exactly where the store opened and a throwaway run on an image held (ADR 0055 decision 8).
 
+mod oci;
 mod store;
 mod tar;
 mod unpack;
@@ -39,7 +40,9 @@ mod tests;
 
 use std::fmt;
 
+pub(crate) use oci::mechanism_is_provable as oci_mechanism_is_provable;
 pub use store::{ImageHold, ImageStore, ImageTree, ImageUpload, UnpackSummary};
+pub use substrate_wire::ImageKind;
 
 /// The most archive bytes one image may have: design 01 § 10's ceiling (design 38 § 3.3).
 pub const MAX_IMAGE_ARCHIVE_BYTES: u64 = substrate_wire::MAX_IMAGE_ARCHIVE_BYTES;
@@ -164,6 +167,12 @@ pub enum EntryRefusal {
     HardLinkTarget,
     /// The root (`.` or `./`) as anything but a directory.
     RootNotDirectory,
+    /// A layer's whiteout that is neither `.wh.<name>` of a name nor `.wh..wh..opq` (ADR 0059
+    /// decision 4).
+    WhiteoutInvalid,
+    /// A layer's whiteout that follows an entry of its own layer that it would remove. A whiteout
+    /// removes only what the layers below created, so its layer names it first.
+    WhiteoutAfterEntry,
 }
 
 impl fmt::Display for EntryRefusal {
@@ -196,6 +205,11 @@ impl fmt::Display for EntryRefusal {
             Self::HardLinkTarget => formatter
                 .write_str("the hard link names no regular file the archive already unpacked"),
             Self::RootNotDirectory => formatter.write_str("the root entry is not a directory"),
+            Self::WhiteoutInvalid => {
+                formatter.write_str("the whiteout is neither `.wh.<name>` nor `.wh..wh..opq`")
+            }
+            Self::WhiteoutAfterEntry => formatter
+                .write_str("the whiteout follows an entry of its own layer that it would remove"),
         }
     }
 }
@@ -206,12 +220,36 @@ impl fmt::Display for EntryRefusal {
 pub enum ImageError {
     #[error("image.digest-invalid: the digest is not `sha256:` and 64 lower-case hex")]
     DigestInvalid,
-    #[error("image.size-mismatch: {received} bytes were received, {expected} were declared")]
-    SizeMismatch { expected: u64, received: u64 },
-    #[error("image.digest-mismatch: the archive's digest is {observed}")]
+    #[error("image.size-mismatch: {}", size_mismatch(blob.as_deref(), *expected, *received))]
+    SizeMismatch {
+        expected: u64,
+        received: u64,
+        /// The descriptor digest of a blob of an OCI image staged at another size; `None` for the
+        /// bytes of the upload as a whole.
+        blob: Option<String>,
+    },
+    #[error("image.digest-mismatch: {}", digest_mismatch(blob.as_deref(), observed))]
     DigestMismatch {
         /// `sha256:<hex>` of the bytes received.
         observed: String,
+        /// The descriptor digest of a blob of an OCI image whose bytes differ; `None` for the
+        /// archive or the manifest, which the create named.
+        blob: Option<String>,
+    },
+    #[error(
+        "image.chunk-out-of-order: the blob has {received} bytes, and the chunk's offset is \
+         {offset}"
+    )]
+    ChunkOutOfOrder { offset: u64, received: u64 },
+    #[error("image.index-unserved: the manifest is an image index or a manifest list")]
+    IndexUnserved,
+    #[error("image.layers-exceeded: {reason}")]
+    LayersExceeded { reason: String },
+    #[error("image.layer-media-type-unserved: the layer {layer} has the media type {media_type:?}")]
+    LayerMediaTypeUnserved {
+        /// The layer's descriptor digest.
+        layer: String,
+        media_type: String,
     },
     #[error("image.archive-invalid: {reason}")]
     ArchiveInvalid { reason: String },
@@ -244,6 +282,10 @@ impl ImageError {
             Self::DigestInvalid => "image.digest-invalid",
             Self::SizeMismatch { .. } => "image.size-mismatch",
             Self::DigestMismatch { .. } => "image.digest-mismatch",
+            Self::ChunkOutOfOrder { .. } => "image.chunk-out-of-order",
+            Self::IndexUnserved => "image.index-unserved",
+            Self::LayersExceeded { .. } => "image.layers-exceeded",
+            Self::LayerMediaTypeUnserved { .. } => "image.layer-media-type-unserved",
             Self::ArchiveInvalid { .. } => "image.archive-invalid",
             Self::EntryRefused { .. } => "image.entry-refused",
             Self::ArchiveLimit { .. } => "image.archive-limit",
@@ -269,6 +311,24 @@ impl ImageError {
             entry: String::from_utf8_lossy(entry).into_owned(),
             refusal,
         }
+    }
+}
+
+fn size_mismatch(blob: Option<&str>, expected: u64, received: u64) -> String {
+    match blob {
+        Some(blob) => {
+            format!(
+                "the blob {blob} has {received} bytes staged, and its descriptor states {expected}"
+            )
+        }
+        None => format!("{received} bytes were received, {expected} were declared"),
+    }
+}
+
+fn digest_mismatch(blob: Option<&str>, observed: &str) -> String {
+    match blob {
+        Some(blob) => format!("the digest of the blob {blob} is {observed}"),
+        None => format!("the archive's digest is {observed}"),
     }
 }
 

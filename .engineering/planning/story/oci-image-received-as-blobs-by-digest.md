@@ -39,7 +39,7 @@ scope:
   path: scripts/gate.sh
 - confidence: cited
   path: xtask/src/bundle
-revision: 8
+revision: 9
 transitions:
 - {from: "draft", to: "proposed", at: "2026-11-30T16:36:03Z", actor: "human:operator", revision: 7}
 - {from: "proposed", to: "active", at: "2026-11-30T16:36:03Z", actor: "human:operator", revision: 8, decided_on: {"recorded":{"approval":1}}}
@@ -278,7 +278,7 @@ that refusal to the same row. "Nothing left" means, read on the host by the imag
      no tree published;
    - per blob, daemon: `crates/substrate-daemon/src/app/tests/images.rs`
      `an_oci_blob_off_its_descriptor_size_is_a_size_mismatch_and_removes_the_record`: the complete
-     answers 422 `image.size-mismatch`, the operation is recorded refused, a `GET` of the manifest
+     answers 422 `image.size-mismatch`, the operation is recorded terminal (`finish_removing`, as for every driver refusal at the complete), a `GET` of the manifest
      digest answers `image.not-found`, and the driver holds no upload or tree;
    - total, daemon, same file: `an_oci_upload_short_of_its_size_is_a_size_mismatch_and_continues`:
      an `oci` record with one byte of `size_bytes` missing answers `image.size-mismatch` at
