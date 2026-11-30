@@ -2,7 +2,7 @@
 format: aep.planning-md/3
 id: architecture-decision-record:oci-images-unpack-and-run-rootless-on-the-host-driver
 kind: architecture-decision-record
-status: proposed
+status: accepted
 title: The daemon unpacks an OCI image by digest and runs it rootless under the host driver's confinement
 summary: 'D5 = A: manifest digest, blobs by digest, layers and whiteouts into one tree, bubblewrap with one mapped id, image config defaults, an overlay top, secret files; reverses ADR 0055 decision 9.'
 owner: substrate
@@ -16,7 +16,9 @@ relations:
 - informed_by: story:docker-image-backed-workload-slice
 - informed_by: epic:container-driver-entry
 - informed_by: story:container-private-exec-bootstrap
-revision: 1
+revision: 2
+transitions:
+- {from: "proposed", to: "accepted", at: "2026-11-30T13:45:26Z", actor: "human:operator", revision: 2, decided_on: {"recorded":{"approval":1}}}
 ---
 # The daemon unpacks an OCI image by digest and runs it rootless under the host driver's confinement
 
