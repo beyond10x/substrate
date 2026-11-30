@@ -835,7 +835,7 @@ entries is `confinement.exec-subpaths-exceeded`; the wire answers the same list
 **The runner has a third lane, the namespace lane.** It runs only when
 `SUBSTRATE_VECTORS_KUBERNETES_CONFIG` names a namespace driver's kubeconfig. It starts the shipped
 daemon with `--driver kubernetes` on its Unix socket, as deployment `dep_namespace_vectors`, and
-runs `NAMESPACE_CASES` (71) once. These are selected by the facts a kind cluster publishes: a
+runs `NAMESPACE_CASES` (78) once. These are selected by the facts a kind cluster publishes: a
 probed snapshot with `confinement.no-egress` absent and both executable-list facts absent
 (design 37), the workspace and file routes, the promoted
 route inventory, the eight root-page cases the wire alone sets up (ADR 0052; a FIFO, a symbolic

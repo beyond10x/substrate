@@ -12012,8 +12012,11 @@ const NAMESPACE_DESTROY: Duration = Duration::from_mins(3);
 /// which it is on every cluster this lane has run on (design 34 § 10.3 O3). Of ADR 0052's root
 /// page it runs the eight cases the wire alone can set up ([`check_root_page`]); a FIFO, a
 /// symbolic link and `.git` at the root are absent here, because no route of this lane makes one.
-/// Of design 37 it runs the one case that both executable-list facts are absent.
-const NAMESPACE_CASES: usize = 71;
+/// Of design 37 it runs the one case that both executable-list facts are absent. Its route
+/// inventory probes every route of the advertised bundle, the seven workload routes of `0.33.0`
+/// included: the router serves them on every driver and answers the probe's shape before it reads
+/// `workload.supervised`, which this driver never publishes.
+const NAMESPACE_CASES: usize = 78;
 
 /// The shipped daemon over the Kubernetes namespace driver, through its Unix socket: the same
 /// wire the other lanes assert, against a cluster. Unset, the lane is absent: nothing runs and
