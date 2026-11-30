@@ -9,7 +9,7 @@ owner: substrate
 relations:
 - informed_by: epic:long-lived-service-on-the-host-driver
 - informed_by: epic:container-driver-entry
-revision: 1
+revision: 4
 ---
 # Epic: an OCI image by digest runs rootless as a supervised workload on the host driver
 
@@ -66,7 +66,7 @@ through the Rust SDK:
 | item | story |
 |---|---|
 | 1 | `story:oci-image-received-as-blobs-by-digest` |
-| 2 | `story:oci-workload-takes-the-image-config`, `story:oci-run-writes-to-a-private-top-removed-at-its-end`, `story:per-run-secret-value-at-a-file-path`, `story:sdk-drives-workload-routes` |
+| 2 | `story:sdk-drives-workload-routes`, `story:workload-spec-names-its-user-and-stop`, `story:oci-run-writes-to-a-private-top-removed-at-its-end`, `story:oci-workload-takes-the-image-config`, `story:per-run-secret-value-at-a-file-path` |
 | 3 | `story:a-port-reached-only-by-the-runs-it-allows` |
 | 4 | `story:machine-proves-a-rootless-oci-run` |
 
@@ -78,25 +78,36 @@ endpoint (`story:inbound-endpoint-for-a-confined-exec`, ADR 0057) and the per-ru
 
 ## Decisions
 
-- `architecture-decision-record:oci-images-unpack-and-run-rootless-on-the-host-driver` records
-  D5 = A. It reverses ADR 0055 decision 9 and amends ADR 0055 decisions 1 and 7, ADR 0056
-  decision 2 and the delivery rule of ADR 0058. It changes neither ADR 0044 decision 8 nor the
-  Docker driver track. A numbered ADR under `adr/` carries it before code (invariant 8).
-- `architecture-decision-record:a-declared-port-is-reachable-only-from-the-runs-it-allows`: a new
-  reach between two confined runs, beside the exposures of ADR 0057.
-  `decision-blocker:who-picks-the-address-a-peer-dials` holds its open question.
+- `architecture-decision-record:oci-images-unpack-and-run-rootless-on-the-host-driver`, accepted
+  (D7 = A with its four defaults), records D5 = A. It reverses ADR 0055 decision 9 and amends ADR
+  0055 decisions 1 and 7, ADR 0056 decision 2 and the delivery rule of ADR 0058. It changes neither
+  ADR 0044 decision 8 nor the Docker driver track. A numbered ADR under `adr/` carries it before
+  code (invariant 8). Its body was corrected after acceptance: the outside id of the mapping is read
+  on the host.
+- `architecture-decision-record:a-declared-port-is-reachable-only-from-the-runs-it-allows`,
+  accepted (D8 = A): a new reach between two confined runs, beside the exposures of ADR 0057.
+  `decision-blocker:who-picks-the-address-a-peer-dials` is cleared by its option A: the peer's
+  spec declares each `{name, port, target}` it dials, and the daemon writes the name into the
+  peer's `/etc/hosts`.
 
 ## Order
 
-1. `story:oci-image-received-as-blobs-by-digest`, after the tar store.
-2. `story:sdk-drives-workload-routes`, after `story:host-driver-supervised-workload`.
-3. `story:oci-workload-takes-the-image-config` and
-   `story:oci-run-writes-to-a-private-top-removed-at-its-end`, side by side, after 1 and the
-   workload family.
-4. `story:per-run-secret-value-at-a-file-path` after the private top and the per-run secret
-   value; `story:machine-proves-a-rootless-oci-run` after 3.
-5. `story:a-port-reached-only-by-the-runs-it-allows` after the inbound endpoint, the workload
-   family and its blocker, beside 3 and 4.
+The `depends_on` edges decide; this is what they give.
+
+1. `story:oci-image-received-as-blobs-by-digest`, after the tar store. With it, the SDK uploads an
+   image and runs a bounded exec on its digest, before any workload exists.
+2. `story:workload-spec-names-its-user-and-stop`, after `story:host-driver-supervised-workload`,
+   beside 1.
+3. `story:sdk-drives-workload-routes`, after 1 and the workload family;
+   `story:oci-run-writes-to-a-private-top-removed-at-its-end`, after 1 and the workload family,
+   beside it.
+4. `story:oci-workload-takes-the-image-config`, after 2, 3 and the private top (a workload on an
+   OCI image is refused without `image.writable-top`); `story:per-run-secret-value-at-a-file-path`,
+   after the private top, the SDK story and the per-run secret value.
+5. `story:machine-proves-a-rootless-oci-run`, after 2, 3 and the private top. Its predicate does not
+   include `exec.secret-files` or `endpoint.peers`; each of those stories adds its own accessor.
+6. `story:a-port-reached-only-by-the-runs-it-allows`, on a tar image, after the inbound endpoint, the
+   workload family and the SDK story, beside 4 and 5.
 
 ## Out of scope
 

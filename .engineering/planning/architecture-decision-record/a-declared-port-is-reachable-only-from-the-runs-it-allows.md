@@ -9,7 +9,7 @@ owner: substrate
 relations:
 - decides: story:a-port-reached-only-by-the-runs-it-allows
 - informed_by: story:inbound-endpoint-for-a-confined-exec
-revision: 2
+revision: 3
 transitions:
 - {from: "proposed", to: "accepted", at: "2026-11-30T13:46:38Z", actor: "human:operator", revision: 2, decided_on: {"recorded":{"approval":1}}}
 ---
@@ -19,6 +19,11 @@ Status: proposed. A new reach between two confined runs, which no recorded decis
 is put to the operator with a default, and a numbered ADR under `adr/` carries it before code
 (invariant 8). It extends ADR 0057 and changes none of its decisions.
 `decision-blocker:who-picks-the-address-a-peer-dials` holds the one question it leaves open.
+
+Correction of 2026-11-30, made after acceptance: it follows the operator's answer A to the D8
+blocker ("endpoints and workloads may be made in any order"). Decision 1 assumed option B and
+refused an absent peer; it now names peers by workload name and accepts one not yet deployed, and
+`endpoint.peer-not-found` is dropped. Decision 3 now states the answer.
 
 ## Context
 
@@ -39,21 +44,22 @@ is put to the operator with a default, and a numbered ADR under `adr/` carries i
 ## Decision
 
 1. **An endpoint may have the exposure `peers`.** `POST /v1/endpoints` takes `{target, port,
-   exposure: peers, peers: [{workload} | {exec}]}`, at most `MAX_ENDPOINT_PEERS` peers (16, a
-   proposal). A peer is a run of the same subject. A peer that is absent, terminal or of another
-   subject is `endpoint.peer-not-found` (404), one answer for all three (design 04 § 9). The
-   target is named as in ADR 0057 decision 1.
+   exposure: peers, peers: [{workload: <name>}]}`, at most `MAX_ENDPOINT_PEERS` peers (16, a
+   proposal). A peer is named by the name of a workload of the endpoint's subject, resolved in that
+   subject only, and need not be deployed yet: endpoints and workloads may be made in any order.
+   The relay for a peer starts once a workload of that name runs and declares a dial to the
+   endpoint's target and port (decision 3). The target is named as in ADR 0057 decision 1.
 2. **Nothing listens on the host.** For each peer, the daemon puts one listener inside the
    network namespace of that peer, by the helper of the egress aperture. Per accepted
    connection, the helper of ADR 0057 decision 3 connects to `127.0.0.1:<port>` inside the target
    namespace, and a relay in the host namespace copies the bytes. Neither run gets an interface or
    a destination of its own, so `exec.no-egress` stays `true` for both. A process of the host, a
    run that is not a peer, and a peer on another port reach nothing.
-3. **The address a peer dials is reported by Substrate.** Its shape and the moment it is known
-   are the open question of the blocker. The default there is that the spec of the peer declares,
-   at deploy, the name and port it dials. The daemon then gives the name a loopback address in the
-   `/etc/hosts` of the peer, and a connection is relayed only while an endpoint of the target lists
-   that peer.
+3. **The address a peer dials is reported by Substrate.** By the blocker's answer A, the spec of
+   the peer declares, at deploy, each `{name, port, target}` it dials. The daemon gives the name a
+   loopback address in the `/etc/hosts` of the peer and a listener there, reports the address on
+   the peer's applied record, and relays a connection only while an endpoint of the target lists
+   that peer; otherwise the connection is closed at accept.
 4. **Lifetime** follows ADR 0057 decision 4 on the target side. On the peer side, a listener ends
    with the namespace of the peer and is made again in the new namespace when a workload peer is
    launched again. A connection ends with either namespace.
@@ -84,3 +90,4 @@ is put to the operator with a default, and a numbered ADR under `adr/` carries i
 
 The address model of cloudspec, which the caller maps onto peers and ports; a reach across
 nodes; authentication on a connection; a byte bound or idle timeout.
+

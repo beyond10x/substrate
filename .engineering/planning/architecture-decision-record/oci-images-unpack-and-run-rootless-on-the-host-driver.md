@@ -16,7 +16,8 @@ relations:
 - informed_by: story:docker-image-backed-workload-slice
 - informed_by: epic:container-driver-entry
 - informed_by: story:container-private-exec-bootstrap
-revision: 2
+- decides: story:workload-spec-names-its-user-and-stop
+revision: 3
 transitions:
 - {from: "proposed", to: "accepted", at: "2026-11-30T13:45:26Z", actor: "human:operator", revision: 2, decided_on: {"recorded":{"approval":1}}}
 ---
@@ -25,6 +26,12 @@ transitions:
 Status: proposed. It records the decision of the operator, D5 = A of 2026-11-30, and the answers
 its stories need. A numbered ADR under `adr/` (the next free number when it is written) carries it
 before any code (invariant 8). The questions at the end take their default where nobody answers.
+
+Correction of 2026-11-30, made after acceptance: decisions 5 and 9 read the mapping from inside
+the run, where `--disable-userns` shows the inside id twice; they now read the outside id from
+the host-side `/proc/<pid>/uid_map` of a run started with a `--uid` other than the daemon's. The
+citation of the `--ro-bind-data` code pointed at a test's comment and now names
+`exec_gate.rs:485`. The decision is unchanged.
 
 ## Context
 
@@ -44,7 +51,7 @@ before any code (invariant 8). The questions at the end take their default where
 - A per-run secret value is a sealed memfd at a descriptor, and "no file the run can see by
   path" (`adr/0058-a-start-carries-a-per-run-secret-value-held-in-memory.md:132`). The driver
   already puts bytes at a view path from a descriptor with `--ro-bind-data` for the exec gate
-  helper (`crates/substrate-host/src/process.rs:9917`).
+  helper (`crates/substrate-host/src/exec_gate.rs:485`).
 - The `oci` adapter runs an image by digest through Docker or podman, in-process, off the wire
   (`crates/substrate-host/src/confinement/oci.rs:1-2`; ADR 0044 decision 8). The Docker driver
   track of `ROADMAP.md` (`:30`) and `story:docker-image-backed-workload-slice` serve images
@@ -81,7 +88,10 @@ before any code (invariant 8). The questions at the end take their default where
    per digest and held per subject, as the tar tree is (ADR 0055, amendment of 2026-11-28).
 5. **The run is rootless with one mapped id.** The run sees one uid and one gid: those of the
    config `User` when it is numeric (`uid` or `uid:gid`), else 0, each mapped to the uid and gid
-   of the daemon; the `uid_map` of the run holds one line of length 1. Files of the tree belong to
+   of the daemon. The mapping is one line of length 1, and the daemon's uid in it is seen only from
+   the host: the host-side `/proc/<pid>/uid_map` of the run reads `<inside id> <daemon uid> 1`.
+   Inside the run, under `--disable-userns`, `/proc/self/uid_map` reads `<inside id> <inside id> 1`.
+   Files of the tree belong to
    the daemon (ADR 0055 keeps no owner), so inside they belong to the mapped id. A spec may name
    `user: {uid, gid}`, which wins. A config `User` that is a name is refused
    `image.user-unresolved` (422) unless the spec names `user` (question Q3).
@@ -108,8 +118,10 @@ before any code (invariant 8). The questions at the end take their default where
 9. **Each capability is a fact published after a throwaway run proved it**, and absent otherwise
    (invariant 3): `image.oci` (an OCI image unpacked and a run read a file of it),
    `image.writable-top` (a run wrote to its top, and the top was gone after the run),
-   `exec.secret-files` (a run read a value at its path), and `exec.user-mapping` (the `uid_map`
-   and `gid_map` the run read, each one line of length 1). The names are proposals the slices fix.
+   `exec.secret-files` (a run read a value at its path), and `exec.user-mapping` (the daemon's
+   read of the host-side `/proc/<pid>/uid_map` and `gid_map` of a run it started with a `--uid`
+   and `--gid` other than its own, each one line of length 1 whose outside id is the daemon's).
+   The names are proposals the slices fix.
 10. **Each slice is a successor bundle** that rewrites no released byte (invariant 6), with a
     vector for each refusal.
 
@@ -162,3 +174,4 @@ before any code (invariant 8). The questions at the end take their default where
 A registry, pull, build or push; an image index; a workload that survives its daemon; an OCI run
 when the daemon itself runs in a container (`story:container-private-exec-bootstrap`); the number
 of each successor bundle.
+
