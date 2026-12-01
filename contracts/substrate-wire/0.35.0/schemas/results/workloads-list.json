@@ -1,0 +1,18 @@
+{
+  "$id": "urn:b10x:substrate-wire:0.35.0:result:workloads-list",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "items": {
+      "items": {
+        "$ref": "../resource.json#/$defs/workload"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "items"
+  ],
+  "title": "workloads-list operation result",
+  "type": "object"
+}

@@ -1,0 +1,17 @@
+{
+  "$id": "urn:b10x:substrate-wire:0.35.0:input:workloads-logs",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Reads the newest lines of the workload's ring, at most MAX_WORKLOAD_LOG_READ_BYTES of text (ADR 0056 decision 9).",
+  "properties": {},
+  "required": [],
+  "title": "workloads-logs operation input",
+  "type": "object",
+  "x-b10x-refusals": [
+    {
+      "class": "refused",
+      "code": "workload.not-found",
+      "status": 404
+    }
+  ]
+}

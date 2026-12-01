@@ -15,7 +15,12 @@ use std::path::Path;
 /// it cannot open exits 3. For a workload (ADR 0056): `say <text>` writes `<text> out` to stdout
 /// and `<text> err` to stderr, then waits for a signal, so a `SIGTERM` ends it; `connect <ip>
 /// <port>` writes `rc=<rc> errno=<name>` of one TCP connect; `userns` writes `rc=<rc>` of an
-/// `unshare(CLONE_NEWUSER)`; `env` writes its environment, one `NAME=value` a line.
+/// `unshare(CLONE_NEWUSER)`; `env` writes its environment, one `NAME=value` a line. For the
+/// user and the stop of a workload (bundle `0.35.0`): `ids` writes the `Uid:` and `Gid:` lines
+/// of its `/proc/self/status` and its `/proc/self/uid_map`, then waits for a signal; `trap
+/// <signal>` writes `trapping <signal>` once its handler is installed, and `got <signal>` and
+/// exits 0 once that signal arrives; `ignore <signal>` writes `ignoring <signal>` once it
+/// ignores that signal, then waits for another. The signals are the six a stop may name.
 pub const IMAGE_PROGRAM: &str = r#"
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -23,6 +28,7 @@ pub const IMAGE_PROGRAM: &str = r#"
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <sched.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -45,6 +51,24 @@ static const char *errno_name(int number) {
     case ETIMEDOUT: return "ETIMEDOUT";
     default: return "other";
     }
+}
+
+/* The six signals a workload's stop may name. */
+static int signal_number(const char *name) {
+    if (!strcmp(name, "SIGTERM")) return SIGTERM;
+    if (!strcmp(name, "SIGINT")) return SIGINT;
+    if (!strcmp(name, "SIGQUIT")) return SIGQUIT;
+    if (!strcmp(name, "SIGHUP")) return SIGHUP;
+    if (!strcmp(name, "SIGUSR1")) return SIGUSR1;
+    if (!strcmp(name, "SIGUSR2")) return SIGUSR2;
+    return 0;
+}
+
+static volatile sig_atomic_t caught;
+
+static void on_signal(int number) {
+    (void)number;
+    caught = 1;
 }
 
 int main(int argc, char **argv) {
@@ -86,6 +110,47 @@ int main(int argc, char **argv) {
     if (argc == 3 && !strcmp(argv[1], "sleep")) {
         sleep((unsigned)atoi(argv[2]));
         return 0;
+    }
+    if (argc == 2 && !strcmp(argv[1], "ids")) {
+        char line[256];
+        FILE *status = fopen("/proc/self/status", "r");
+        if (!status) return 3;
+        while (fgets(line, sizeof line, status))
+            if (!strncmp(line, "Uid:", 4) || !strncmp(line, "Gid:", 4)) fputs(line, stdout);
+        fclose(status);
+        FILE *map = fopen("/proc/self/uid_map", "r");
+        if (!map) return 3;
+        while (fgets(line, sizeof line, map)) fputs(line, stdout);
+        fclose(map);
+        fflush(stdout);
+        for (;;) pause();
+    }
+    if (argc == 3 && !strcmp(argv[1], "trap")) {
+        int number = signal_number(argv[2]);
+        if (number == 0) return 2;
+        struct sigaction action;
+        memset(&action, 0, sizeof action);
+        action.sa_handler = on_signal;
+        sigemptyset(&action.sa_mask);
+        if (sigaction(number, &action, NULL) != 0) return 3;
+        /* Blocked until sigsuspend, so a signal between the check and the wait is not lost. */
+        sigset_t blocked, open;
+        sigemptyset(&blocked);
+        sigaddset(&blocked, number);
+        if (sigprocmask(SIG_BLOCK, &blocked, &open) != 0) return 3;
+        sigdelset(&open, number);
+        printf("trapping %s\n", argv[2]);
+        while (!caught) sigsuspend(&open);
+        printf("got %s\n", argv[2]);
+        fflush(stdout);
+        return 0;
+    }
+    if (argc == 3 && !strcmp(argv[1], "ignore")) {
+        int number = signal_number(argv[2]);
+        if (number == 0) return 2;
+        if (signal(number, SIG_IGN) == SIG_ERR) return 3;
+        printf("ignoring %s\n", argv[2]);
+        for (;;) pause();
     }
     return 2;
 }

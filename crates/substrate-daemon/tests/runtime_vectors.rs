@@ -56,9 +56,9 @@ const DAEMON: &str = env!("CARGO_BIN_EXE_substrate-daemon");
 const CGROUP_EXEC: &str = env!("CARGO_BIN_EXE_substrate-cgroup-exec");
 const DAEMON_OVERRIDE_VARIABLE: &str = "SUBSTRATE_VECTORS_DAEMON";
 /// Pinned independently of the daemon implementation: the clean-room client verifies what ships.
-const ADVERTISED_CONTRACT: &str = "substrate-wire/0.34.0";
+const ADVERTISED_CONTRACT: &str = "substrate-wire/0.35.0";
 const ADVERTISED_CONTRACT_SHA256: &str =
-    "5f3f207a1c1702a59031cd999b52aa52d4ba4a3ca1aca298df915a65acf36dcc";
+    "9ff5258903240d37a4e6496ac15daa96e63e65ee49d2b0f07cbc5ab5407a04d0";
 
 fn daemon_binary() -> PathBuf {
     std::env::var_os(DAEMON_OVERRIDE_VARIABLE).map_or_else(|| PathBuf::from(DAEMON), PathBuf::from)
@@ -3129,7 +3129,7 @@ async fn check_promoted_route_inventory(
     let expected: BTreeSet<String> = {
         let registry = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../..")
-            .join("contracts/substrate-wire/0.34.0/operations.json");
+            .join("contracts/substrate-wire/0.35.0/operations.json");
         let document: Value = serde_json::from_slice(
             &std::fs::read(&registry).expect("promoted operation registry bytes"),
         )
@@ -10704,7 +10704,7 @@ async fn runtime_clean_room_runs_on_images() {
 // ---------------------------------------------------------------------------------------------
 
 /// The delegated cases of the workloads, each printing its own line, in the order they run.
-const WORKLOAD_DELEGATED_NAMES: [&str; 57] = [
+const WORKLOAD_DELEGATED_NAMES: [&str; 67] = [
     "runtime workloads fact",
     "runtime workloads deploy runs",
     "runtime workloads applied image",
@@ -10750,6 +10750,16 @@ const WORKLOAD_DELEGATED_NAMES: [&str; 57] = [
     "runtime workloads delete removes the record",
     "runtime workloads delete ends the ring",
     "runtime workloads delete event",
+    "runtime workloads user seen inside",
+    "runtime workloads user maps one id",
+    "runtime workloads user applied",
+    "runtime workloads defaults applied",
+    "runtime workloads stop applied",
+    "runtime workloads stop signal",
+    "runtime workloads stop signal ends the program",
+    "runtime workloads stop grace",
+    "runtime workloads stop grace leaves no cgroup",
+    "runtime workloads restart stops by the spec",
     "runtime workloads relaunched after a daemon restart",
     "runtime workloads relaunch removed the old cgroup",
     "runtime workloads relaunch new run",
@@ -11083,6 +11093,42 @@ async fn check_workloads_unserved(daemon: &Daemon, machine: &Value) -> usize {
     .await;
     expect_error(&answered, 422, "request.schema-invalid");
     passed += 1;
+    // Bundle 0.35.0: a stop grace, a user id or a stop signal out of its range is refused by the
+    // shape, before the fact is asked, each as its vector answers it.
+    for (tag, member, value, vector) in [
+        (
+            "GRACE",
+            "stop",
+            json!({ "grace_ms": 300_001 }),
+            "workload-deploy-stop-grace-over-its-bound-is-schema-invalid.json",
+        ),
+        (
+            "UID",
+            "user",
+            json!({ "uid": 2_147_483_648_u64, "gid": 4321 }),
+            "workload-deploy-user-id-over-its-bound-is-schema-invalid.json",
+        ),
+        (
+            "SIGNAL",
+            "stop",
+            json!({ "signal": "SIGKILL" }),
+            "workload-deploy-stop-signal-off-its-six-is-schema-invalid.json",
+        ),
+    ] {
+        let mut input = spec.clone();
+        input[member] = value;
+        let answered = workload_mutation(
+            daemon,
+            "POST",
+            "/v1/workloads",
+            &format!("01JWORKLOAD-SHAPE-{tag}"),
+            &input,
+        )
+        .await;
+        expect_error(&answered, 422, "request.schema-invalid");
+        expect_vector_answer(&answered, vector);
+        passed += 1;
+    }
     // Bundle 0.34.0 serves a restart policy and a lease: a deploy naming either is well formed,
     // so it is unserved here, where 0.33.0 answered 422.
     let mut restart = spec.clone();
@@ -11522,6 +11568,8 @@ async fn check_confined_workloads(
     );
     cases.executed("delete event");
 
+    check_workload_user_and_stop(daemon, root, &digest, &web, cases).await;
+
     // What the restart finds: one running workload and one stopped.
     let again = text(
         &deploy_workload(
@@ -11553,6 +11601,166 @@ async fn check_confined_workloads(
         stopped_restarts: rested["restarts"].clone(),
         live: vec![web, again],
     }
+}
+
+/// The fields of the line of `texts` that starts with `prefix`, the prefix left out.
+fn fields_of<'a>(texts: &'a [String], prefix: &str) -> Option<Vec<&'a str>> {
+    texts
+        .iter()
+        .find_map(|line| line.strip_prefix(prefix))
+        .map(|rest| rest.split_whitespace().collect())
+}
+
+/// The process of `cgroup` whose `comm` is `comm`: the program, never the bubblewrap leader.
+fn member_named(cgroup: &Path, comm: &str) -> String {
+    control(cgroup, "cgroup.procs")
+        .lines()
+        .find(|pid| {
+            std::fs::read_to_string(format!("/proc/{pid}/comm"))
+                .is_ok_and(|named| named.trim_end() == comm)
+        })
+        .unwrap_or_else(|| panic!("no member of {} is {comm}", cgroup.display()))
+        .to_owned()
+}
+
+/// The delegated cases of bundle `0.35.0` (story `workload-spec-names-its-user-and-stop`, ADR
+/// 0059 decisions 5 and 6, ADR 0056 decision 5): the one id a run is mapped to, seen inside and
+/// from the host, and the signal and the grace its spec names, by the stop route and by the
+/// restart route.
+#[allow(clippy::too_many_lines)] // One case after another, each against the same daemon.
+async fn check_workload_user_and_stop(
+    daemon: &Daemon,
+    root: &Path,
+    digest: &str,
+    web: &str,
+    cases: &mut WorkloadCases,
+) {
+    // The user: one uid and one gid, each mapped to the daemon's, in one line of length 1. The
+    // exec's `--dev` makes bubblewrap nest a second user namespace (uid 0 in the first, for
+    // devpts), so inside the run the one line maps 4321 to that 0; the host-side read below
+    // maps it to the daemon's uid.
+    let mut ids_spec = workload_spec("ids", digest, &["/bin/probe", "ids"]);
+    ids_spec["user"] = json!({ "uid": 4321, "gid": 4321 });
+    let ids = text(&deploy_workload(daemon, "01JWORKLOAD-DEPLOY-IDS", &ids_spec).await["id"]);
+    let running = await_workload(daemon, &ids, "running", WORKLOAD_DEADLINE).await;
+    let lines = await_log(daemon, &ids, |lines| stdout_texts(lines).len() >= 3).await;
+    let texts = stdout_texts(&lines);
+    let four = Some(vec!["4321"; 4]);
+    assert_eq!(fields_of(&texts, "Uid:"), four, "{texts:?}");
+    assert_eq!(fields_of(&texts, "Gid:"), four, "{texts:?}");
+    let maps: Vec<Vec<&str>> = texts
+        .iter()
+        .filter(|line| !line.starts_with("Uid:") && !line.starts_with("Gid:"))
+        .map(|line| line.split_whitespace().collect())
+        .collect();
+    assert_eq!(maps, [vec!["4321", "0", "1"]], "{texts:?}");
+    cases.executed("user seen inside");
+    let program = member_named(&run_cgroup(root, &running), "probe");
+    let map = std::fs::read_to_string(format!("/proc/{program}/uid_map"))
+        .unwrap_or_else(|error| panic!("/proc/{program}/uid_map: {error}"));
+    let daemon_uid = nix::unistd::getuid().as_raw().to_string();
+    let outside: Vec<Vec<&str>> = map
+        .lines()
+        .map(|line| line.split_whitespace().collect())
+        .collect();
+    assert_eq!(outside, [vec!["4321", daemon_uid.as_str(), "1"]], "{map}");
+    cases.executed("user maps one id");
+    let (status, read) = read_workload(daemon, &ids).await;
+    assert_eq!(status, 200, "{read}");
+    assert_eq!(
+        read["result"]["applied"]["user"],
+        json!({ "uid": 4321, "gid": 4321 }),
+        "{read}"
+    );
+    cases.executed("user applied");
+    let (status, read) = read_workload(daemon, web).await;
+    assert_eq!(status, 200, "{read}");
+    assert_eq!(
+        read["result"]["applied"]["user"],
+        json!({
+            "uid": nix::unistd::getuid().as_raw(),
+            "gid": nix::unistd::getgid().as_raw(),
+        }),
+        "{read}"
+    );
+    assert_eq!(
+        read["result"]["applied"]["stop"],
+        json!({ "signal": "SIGTERM", "grace_ms": 10_000 }),
+        "{read}"
+    );
+    cases.executed("defaults applied");
+    workload_verb(daemon, &ids, "stop", "01JWORKLOAD-STOP-IDS").await;
+    await_workload(daemon, &ids, "stopped", WORKLOAD_DEADLINE).await;
+
+    // The stop route: the spec's signal reaches the program, whose handler runs.
+    let trap_argv = ["/bin/probe", "trap", "SIGINT"];
+    let trap_stop = json!({ "signal": "SIGINT", "grace_ms": 2_000 });
+    let mut trap_spec = workload_spec("trap", digest, &trap_argv);
+    trap_spec["stop"] = trap_stop.clone();
+    let trap = text(&deploy_workload(daemon, "01JWORKLOAD-DEPLOY-TRAP", &trap_spec).await["id"]);
+    await_workload(daemon, &trap, "running", WORKLOAD_DEADLINE).await;
+    await_log(daemon, &trap, |lines| {
+        logged(lines, "stdout", "trapping SIGINT", Some(1))
+    })
+    .await;
+    let (status, read) = read_workload(daemon, &trap).await;
+    assert_eq!(status, 200, "{read}");
+    assert_eq!(read["result"]["applied"]["stop"], trap_stop, "{read}");
+    cases.executed("stop applied");
+    workload_verb(daemon, &trap, "stop", "01JWORKLOAD-STOP-TRAP").await;
+    await_log(daemon, &trap, |lines| {
+        logged(lines, "stdout", "got SIGINT", Some(1))
+    })
+    .await;
+    cases.executed("stop signal");
+    let stopped = await_workload(daemon, &trap, "stopped", WORKLOAD_DEADLINE).await;
+    assert_eq!(stopped["last_exit"]["cause"], "stop", "{stopped}");
+    assert_eq!(stopped["last_exit"]["code"], 0, "{stopped}");
+    cases.executed("stop signal ends the program");
+
+    // The grace: a program that ignores the signal is killed once the spec's grace ran out.
+    let mut stubborn_spec = workload_spec("stubborn", digest, &["/bin/probe", "ignore", "SIGTERM"]);
+    stubborn_spec["stop"] = json!({ "grace_ms": 200 });
+    let stubborn =
+        text(&deploy_workload(daemon, "01JWORKLOAD-DEPLOY-STUBBORN", &stubborn_spec).await["id"]);
+    let running = await_workload(daemon, &stubborn, "running", WORKLOAD_DEADLINE).await;
+    let cgroup = run_cgroup(root, &running);
+    await_log(daemon, &stubborn, |lines| {
+        logged(lines, "stdout", "ignoring SIGTERM", Some(1))
+    })
+    .await;
+    let asked = Instant::now();
+    let stopped = workload_verb(daemon, &stubborn, "stop", "01JWORKLOAD-STOP-STUBBORN").await;
+    let took = asked.elapsed();
+    assert!(
+        took >= Duration::from_millis(200) && took < Duration::from_secs(5),
+        "the stop took {took:?}: {stopped}"
+    );
+    assert_eq!(stopped["observed"]["state"], "stopped", "{stopped}");
+    assert_eq!(stopped["last_exit"]["cause"], "stop", "{stopped}");
+    cases.executed("stop grace");
+    assert!(!cgroup.exists(), "{}", cgroup.display());
+    cases.executed("stop grace leaves no cgroup");
+
+    // The restart route stops by the spec too.
+    let mut again_spec = workload_spec("trap-again", digest, &trap_argv);
+    again_spec["stop"] = trap_stop;
+    let again =
+        text(&deploy_workload(daemon, "01JWORKLOAD-DEPLOY-TRAP-AGAIN", &again_spec).await["id"]);
+    await_workload(daemon, &again, "running", WORKLOAD_DEADLINE).await;
+    await_log(daemon, &again, |lines| {
+        logged(lines, "stdout", "trapping SIGINT", Some(1))
+    })
+    .await;
+    let restarted = workload_verb(daemon, &again, "restart", "01JWORKLOAD-RESTART-TRAP").await;
+    assert_eq!(restarted["applied"]["run"], 2, "{restarted}");
+    await_log(daemon, &again, |lines| {
+        logged(lines, "stdout", "got SIGINT", Some(1))
+    })
+    .await;
+    cases.executed("restart stops by the spec");
+    workload_verb(daemon, &again, "stop", "01JWORKLOAD-STOP-TRAP-AGAIN").await;
+    await_workload(daemon, &again, "stopped", WORKLOAD_DEADLINE).await;
 }
 
 /// The delegated cases against the second daemon, on the state the first left when it was
@@ -12222,8 +12430,8 @@ async fn runtime_clean_room_restarts_workloads_by_policy() {
 // ---------------------------------------------------------------------------------------------
 
 /// The predecessor printed its case count; the port asserts it, so a case cannot vanish quietly.
-const PORTABLE_CASES: usize = 178;
-const DELEGATED_CASES: usize = 336;
+const PORTABLE_CASES: usize = 181;
+const DELEGATED_CASES: usize = 346;
 
 /// The cases one test function of a lane executes.
 ///
@@ -12285,12 +12493,14 @@ const IMAGE_CASES: LaneCases = LaneCases {
     delegated: 15,
 };
 /// [`runtime_clean_room_supervises_workloads`]: the absent fact, the unserved deploy, its ledger
-/// row, a deploy with a timeout refused by its shape and a deploy with a restart policy and one
-/// with a lease each unserved on the portable lane, and on the delegated lane the 57 cases of
-/// [`WORKLOAD_DELEGATED_NAMES`] (ADR 0056, first slice).
+/// row, a deploy with a timeout refused by its shape, a stop grace, a user id and a stop signal
+/// each refused by its shape as its `0.35.0` vector answers it, and a deploy with a restart
+/// policy and one with a lease each unserved on the portable lane, and on the delegated lane the
+/// 67 cases of [`WORKLOAD_DELEGATED_NAMES`] (ADR 0056, first slice, and the user and the stop of
+/// bundle `0.35.0`).
 const WORKLOAD_CASES: LaneCases = LaneCases {
-    portable: 6,
-    delegated: 57,
+    portable: 9,
+    delegated: 67,
 };
 /// [`runtime_clean_room_restarts_workloads_by_policy`]: the restart and the renewal of no workload
 /// on the portable lane, and on the delegated lane the 18 cases of
@@ -13143,3 +13353,6 @@ async fn an_adopted_directory_removed_after_adopt_is_a_named_refusal_at_exec() {
     );
     daemon.close().await;
 }
+
+#[path = "runtime_vectors_adversary/user_and_stop.rs"]
+mod adversary_user_and_stop;

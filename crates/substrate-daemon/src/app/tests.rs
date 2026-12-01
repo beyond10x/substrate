@@ -2550,6 +2550,8 @@ mod workload_driver {
         pub(in crate::app::tests) failing_stop: AtomicBool,
         /// Called with the workload's id at the start of every stop, before the driver acts.
         pub(in crate::app::tests) on_stop: Mutex<Option<StopHook>>,
+        /// The stop each workload stop carried, in order.
+        pub(in crate::app::tests) stops: Mutex<Vec<(String, substrate_wire::WorkloadStop)>>,
         /// The digest of each upload's bytes, by key.
         uploads: Mutex<HashMap<String, Vec<u8>>>,
     }
@@ -2557,6 +2559,10 @@ mod workload_driver {
     pub(in crate::app::tests) type StopHook = Arc<dyn Fn(&str) + Send + Sync>;
 
     impl WorkloadMemory {
+        pub(in crate::app::tests) fn stops(&self) -> Vec<(String, substrate_wire::WorkloadStop)> {
+            self.stops.lock().clone()
+        }
+
         pub(in crate::app::tests) fn calls(&self) -> Vec<String> {
             self.calls.lock().clone()
         }
@@ -2691,6 +2697,8 @@ mod workload_driver {
             cgroup: format!("substrate-{}-{}", run.id, run.run),
             network: AppliedNetwork::None,
             capability_snapshot: run.capability_snapshot.clone(),
+            user: run.spec.user,
+            stop: run.spec.stop.map(|_| run.spec.stop_or_default()),
         }
     }
 
@@ -2747,12 +2755,17 @@ mod workload_driver {
             );
         }
 
-        async fn workload_stop(&self, id: &str) -> Result<Option<WorkloadRunEnd>, DriverError> {
+        async fn workload_stop(
+            &self,
+            id: &str,
+            stop: substrate_wire::WorkloadStop,
+        ) -> Result<Option<WorkloadRunEnd>, DriverError> {
             let hook = self.0.on_stop.lock().clone();
             if let Some(hook) = hook {
                 hook(id);
             }
             self.0.calls.lock().push(format!("stop {id}"));
+            self.0.stops.lock().push((id.to_owned(), stop));
             if self.0.failing_stop.load(Ordering::SeqCst) {
                 return Err(DriverError::failed(
                     "workload.cgroup-not-empty",

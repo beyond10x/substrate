@@ -1,0 +1,27 @@
+{
+  "$id": "urn:b10x:substrate-wire:0.35.0:input:images-delete",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Deletes the subject's record (ADR 0055 decision 6); the tree goes with the last record of its digest, unless a live run holds it.",
+  "properties": {},
+  "required": [],
+  "title": "images-delete operation input",
+  "type": "object",
+  "x-b10x-refusals": [
+    {
+      "class": "refused",
+      "code": "image.digest-invalid",
+      "status": 422
+    },
+    {
+      "class": "refused",
+      "code": "image.not-found",
+      "status": 404
+    },
+    {
+      "class": "conflict",
+      "code": "image.in-use",
+      "status": 409
+    }
+  ]
+}

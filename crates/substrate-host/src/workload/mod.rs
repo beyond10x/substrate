@@ -8,9 +8,11 @@
 //! rate from `cpu_millicores` (`ProcessRuntime::spawn_workload`).
 //!
 //! The daemon owns the record, the desired state and the counters; this module owns the runs,
-//! their cgroups and the ring of each workload, and answers what it observes. A stop signals the
-//! cgroup with `SIGTERM`, waits [`substrate_wire::WORKLOAD_STOP_GRACE_MS`], kills it with
-//! `cgroup.kill`, observes it empty and removes it ([`stop_run`]). A relaunch after a daemon
+//! their cgroups and the ring of each workload, and answers what it observes. A stop takes the
+//! spec's stop (ADR 0059 decision 6, bundle `0.35.0`): it delivers the stop's signal (`SIGTERM`
+//! by default) to every member of the cgroup but the bubblewrap leader, waits the stop's grace
+//! ([`substrate_wire::WORKLOAD_STOP_GRACE_MS`] by default), kills the cgroup with `cgroup.kill`,
+//! observes it empty and removes it ([`stop_run`]). A relaunch after a daemon
 //! restart (decision 8) never spawns while a cgroup of the workload exists: it retries the
 //! removal with the back-off of decision 5 until it succeeds ([`WorkloadSupervisor::relaunch`]).
 //!
@@ -38,8 +40,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use parking_lot::Mutex;
 use substrate_wire::{
-    MAX_WORKLOAD_CONSECUTIVE_RESTARTS, WORKLOAD_STABLE_MS, WORKLOAD_STOP_GRACE_MS, WorkloadApplied,
-    WorkloadDeployInput, WorkloadLogLine, WorkloadRestart, workload_backoff_ms,
+    MAX_WORKLOAD_CONSECUTIVE_RESTARTS, WORKLOAD_STABLE_MS, WorkloadApplied, WorkloadDeployInput,
+    WorkloadLogLine, WorkloadRestart, WorkloadStop, WorkloadStopSignal, workload_backoff_ms,
 };
 
 pub(crate) use log::WorkloadLog;
@@ -134,8 +136,9 @@ pub enum WorkloadObservation {
 #[async_trait]
 pub(crate) trait RunControl: Send + Sync {
     fn applied(&self) -> WorkloadApplied;
-    /// `SIGTERM` to every member of the run's cgroup.
-    fn terminate(&self) -> Result<(), DriverError>;
+    /// `signal` to every member of the run's cgroup but the bubblewrap leader, so the program's
+    /// own handler runs before `--die-with-parent` could end it.
+    fn terminate(&self, signal: WorkloadStopSignal) -> Result<(), DriverError>;
     /// `cgroup.kill`.
     fn kill(&self) -> Result<(), DriverError>;
     fn is_empty(&self) -> Result<bool, DriverError>;
@@ -162,11 +165,12 @@ pub(crate) trait RunBackend: Send + Sync + 'static {
     ) -> Result<Spawned, DriverError>;
 }
 
-/// The stop of decision 5: `SIGTERM`, then up to `grace` for the cgroup to empty, then
-/// `cgroup.kill`, then the emptiness observed, then the removal.
-pub(crate) async fn stop_run(run: &dyn RunControl, grace: Duration) -> Result<(), DriverError> {
-    run.terminate()?;
-    let deadline = tokio::time::Instant::now() + grace;
+/// The stop of decision 5 by the spec's `stop` (ADR 0059 decision 6): its signal, then up to its
+/// grace for the cgroup to empty, then `cgroup.kill`, then the emptiness observed, then the
+/// removal.
+pub(crate) async fn stop_run(run: &dyn RunControl, stop: WorkloadStop) -> Result<(), DriverError> {
+    run.terminate(stop.signal)?;
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(stop.grace_ms);
     let mut empty = run.is_empty()?;
     while !empty && tokio::time::Instant::now() < deadline {
         tokio::time::sleep(EMPTY_POLL.min(deadline - tokio::time::Instant::now())).await;
@@ -321,8 +325,12 @@ impl WorkloadSupervisor {
         });
     }
 
-    /// Stops the workload's run, if one runs, and answers how it ended.
-    pub(crate) async fn stop(&self, id: &str) -> Result<Option<WorkloadRunEnd>, DriverError> {
+    /// Stops the workload's run, if one runs, by `stop`, and answers how it ended.
+    pub(crate) async fn stop(
+        &self,
+        id: &str,
+        stop: WorkloadStop,
+    ) -> Result<Option<WorkloadRunEnd>, DriverError> {
         let control = {
             let mut entries = self.entries.lock();
             let Some(entry) = entries.get_mut(id) else {
@@ -337,11 +345,7 @@ impl WorkloadSupervisor {
                 return Ok(None);
             }
         };
-        stop_run(
-            control.as_ref(),
-            Duration::from_millis(WORKLOAD_STOP_GRACE_MS),
-        )
-        .await?;
+        stop_run(control.as_ref(), stop).await?;
         let end = tokio::time::timeout(END_SETTLE, control.ended())
             .await
             .unwrap_or_default();
@@ -479,13 +483,9 @@ async fn spawn_run(
     };
     if superseded {
         // A start that cleared the workload's cgroups owns a cgroup that may bear this run's
-        // name: the run is dropped, which kills it, and the cgroup left alone.
-        if !cleared
-            && let Err(error) = stop_run(
-                control.as_ref(),
-                Duration::from_millis(WORKLOAD_STOP_GRACE_MS),
-            )
-            .await
+        // name: the run is dropped, which kills it, and the cgroup left alone. A run a stop
+        // overtook is stopped by its own spec's stop.
+        if !cleared && let Err(error) = stop_run(control.as_ref(), run.spec.stop_or_default()).await
         {
             tracing::warn!(workload = %run.id, code = error.code, "superseded workload run");
         }

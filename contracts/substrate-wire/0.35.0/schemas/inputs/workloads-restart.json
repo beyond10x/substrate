@@ -1,0 +1,17 @@
+{
+  "$id": "urn:b10x:substrate-wire:0.35.0:input:workloads-restart",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Restarts the workload under one operation (ADR 0056 decision 5, bundle 0.35.0): its run stopped as workloads.stop stops it, then a new run started, counted in restarts. A stop that fails starts nothing.",
+  "properties": {},
+  "required": [],
+  "title": "workloads-restart operation input",
+  "type": "object",
+  "x-b10x-refusals": [
+    {
+      "class": "refused",
+      "code": "workload.not-found",
+      "status": 404
+    }
+  ]
+}

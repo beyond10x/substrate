@@ -26,6 +26,7 @@ async fn adversary_a_start_after_the_lease_ended_is_not_undone_by_that_lease() {
     let (id, _) = deployed_as(&app, leased("leased", 1_000)).await;
     *clock.ahead.lock() = chrono::Duration::milliseconds(1_001);
     app.supervise_workloads().await;
+    app.workload_expiries.settled().await;
     let expired = get(&app, SUBJECT, &id).await;
     assert_eq!(expired.1["result"]["last_exit"]["cause"], "lease-expired");
     let started = act(&app, SUBJECT, &id, "start").await;
@@ -48,6 +49,7 @@ async fn adversary_a_restart_after_the_lease_ended_is_not_undone_by_that_lease()
     let (id, _) = deployed_as(&app, leased("leased", 1_000)).await;
     *clock.ahead.lock() = chrono::Duration::milliseconds(1_001);
     app.supervise_workloads().await;
+    app.workload_expiries.settled().await;
     let restarted = act(&app, SUBJECT, &id, "restart").await;
     assert_eq!(restarted.0, StatusCode::OK, "{}", restarted.1);
     assert_eq!(restarted.1["result"]["observed"]["state"], "running");
@@ -99,6 +101,8 @@ async fn adversary_a_restart_route_counts_a_policy_restart_no_round_saw() {
                 cgroup: format!("substrate-{id}-2"),
                 network: substrate_wire::AppliedNetwork::None,
                 capability_snapshot: format!("sha256:{}", "7".repeat(64)),
+                user: None,
+                stop: None,
             },
         },
     );
@@ -125,6 +129,7 @@ async fn adversary_a_lease_expiry_whose_stop_failed_still_ends_lease_expired() {
     memory.failing_stop.store(true, Ordering::SeqCst);
     *clock.ahead.lock() = chrono::Duration::milliseconds(1_001);
     app.supervise_workloads().await;
+    app.workload_expiries.settled().await;
     memory.failing_stop.store(false, Ordering::SeqCst);
     // The round removes the cgroup the failed stop left, and the next one ends the stop.
     app.supervise_workloads().await;

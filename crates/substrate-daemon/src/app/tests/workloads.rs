@@ -956,6 +956,8 @@ async fn restarted(app: &App, memory: &WorkloadMemory, id: &str, run: u64) {
                 cgroup: format!("substrate-{id}-{run}"),
                 network: substrate_wire::AppliedNetwork::None,
                 capability_snapshot: format!("sha256:{}", "7".repeat(64)),
+                user: None,
+                stop: None,
             },
         },
     );
@@ -1295,6 +1297,7 @@ async fn a_renewal_moves_the_expiry_and_an_expired_lease_is_not_renewed() {
     );
     *clock.ahead.lock() = chrono::Duration::milliseconds(3_100);
     app.supervise_workloads().await;
+    app.workload_expiries.settled().await;
     let read = get(&app, SUBJECT, &id).await;
     assert_eq!(
         read.1["result"]["observed"]["state"], "stopped",
@@ -1327,6 +1330,7 @@ async fn a_lease_expiry_is_an_operation_of_the_daemon() {
     }));
     *clock.ahead.lock() = chrono::Duration::milliseconds(1_001);
     app.supervise_workloads().await;
+    app.workload_expiries.settled().await;
     assert_eq!(
         *seen.lock(),
         Some(rows_before + 1),
@@ -1368,4 +1372,37 @@ async fn a_lease_expiry_is_an_operation_of_the_daemon() {
     assert_eq!(ledger_rows(&store, SUBJECT), rows_before + 1);
 }
 
+/// Story `workload-spec-names-its-user-and-stop` § 2 item 8: the driver's stop of a lease expiry
+/// carries the signal and the grace the spec names, as every other stop of the workload does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lease_expiry_stops_by_the_spec() {
+    let (_directory, app, memory, _store, clock) = workload_app_ahead(DEPLOYMENT);
+    upload(&app, SUBJECT).await;
+    let mut leased = spec("leased");
+    leased["lease_ttl"] = json!(1_000);
+    leased["stop"] = json!({ "signal": "SIGINT", "grace_ms": 2_000 });
+    let (id, _) = deployed_as(&app, leased).await;
+    assert!(memory.stops().is_empty(), "{:?}", memory.stops());
+    *clock.ahead.lock() = chrono::Duration::milliseconds(1_001);
+    app.supervise_workloads().await;
+    app.workload_expiries.settled().await;
+    let read = get(&app, SUBJECT, &id).await;
+    assert_eq!(
+        read.1["result"]["last_exit"]["cause"], "lease-expired",
+        "{}",
+        read.1
+    );
+    assert_eq!(
+        memory.stops(),
+        [(
+            id,
+            substrate_wire::WorkloadStop {
+                signal: substrate_wire::WorkloadStopSignal::Int,
+                grace_ms: 2_000,
+            }
+        )]
+    );
+}
+
 mod adversary;
+mod adversary_user_stop;

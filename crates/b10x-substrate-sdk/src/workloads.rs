@@ -1,4 +1,4 @@
-//! The workload client (ADR 0056, bundles `0.33.0` and `0.34.0`): a deploy built by
+//! The workload client (ADR 0056 and ADR 0059, bundles `0.33.0` to `0.35.0`): a deploy built by
 //! [`WorkloadBuilder`], a read and a list, a stop, a start, a restart, a lease renewal and a
 //! delete, the log ring, and the `workload.*` events of one workload. Every mutation is keyed by an operation id and replays its stored outcome on a retry.
 
@@ -26,6 +26,8 @@ pub struct WorkloadBuilder {
     labels: BTreeMap<String, String>,
     apertures: Vec<String>,
     lease: Option<std::time::Duration>,
+    user: Option<substrate_wire::WorkloadUser>,
+    stop: substrate_wire::WorkloadStopSpec,
     operation_id: Option<String>,
 }
 
@@ -87,6 +89,28 @@ impl WorkloadBuilder {
         self
     }
 
+    /// The user every run is mapped to: that one uid and gid, each 0 to
+    /// [`substrate_wire::MAX_WORKLOAD_USER_ID`], mapped to the daemon's own. The daemon's own
+    /// ids when not named.
+    pub fn user(mut self, uid: u32, gid: u32) -> Self {
+        self.user = Some(substrate_wire::WorkloadUser { uid, gid });
+        self
+    }
+
+    /// The signal every stop of the workload delivers first; `SIGTERM` when not named.
+    pub fn stop_signal(mut self, signal: substrate_wire::WorkloadStopSignal) -> Self {
+        self.stop.signal = Some(signal);
+        self
+    }
+
+    /// How long a stop waits after its signal before `cgroup.kill`, whole milliseconds of 0 to
+    /// [`substrate_wire::MAX_WORKLOAD_STOP_GRACE_MS`];
+    /// [`substrate_wire::WORKLOAD_STOP_GRACE_MS`] when not named.
+    pub fn stop_grace(mut self, grace: std::time::Duration) -> Self {
+        self.stop.grace_ms = Some(whole_millis(grace));
+        self
+    }
+
     /// The operation id the deploy is sent under; a fresh one when not named.
     pub fn operation_id(mut self, operation_id: impl Into<String>) -> Self {
         self.operation_id = Some(operation_id.into());
@@ -118,7 +142,9 @@ impl WorkloadBuilder {
             labels: self.labels,
             aperture,
             apertures,
-            lease_ttl: self.lease.map(lease_millis),
+            lease_ttl: self.lease.map(whole_millis),
+            user: self.user,
+            stop: (self.stop != substrate_wire::WorkloadStopSpec::default()).then_some(self.stop),
         };
         let (_, workload): (_, substrate_wire::Workload) = self
             .client
@@ -143,6 +169,8 @@ impl Client {
             labels: BTreeMap::new(),
             apertures: Vec::new(),
             lease: None,
+            user: None,
+            stop: substrate_wire::WorkloadStopSpec::default(),
             operation_id: None,
         }
     }
@@ -207,7 +235,7 @@ impl Client {
             id_segment(IdKind::Workload, id.as_ref())?
         );
         let input = substrate_wire::LeaseRenewInput {
-            ttl_ms: lease_millis(ttl),
+            ttl_ms: whole_millis(ttl),
         };
         let (_, workload): (_, substrate_wire::Workload) =
             self.mutation("POST", &path, &input, operation_id).await?;
@@ -288,8 +316,8 @@ impl Client {
     }
 }
 
-/// A lease in whole milliseconds; one beyond `u64` is sent as `u64::MAX`, which the daemon
-/// refuses as out of bounds.
-fn lease_millis(ttl: std::time::Duration) -> u64 {
-    u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX)
+/// A lease or a grace in whole milliseconds; one beyond `u64` is sent as `u64::MAX`, which the
+/// daemon refuses as out of bounds.
+fn whole_millis(duration: std::time::Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }

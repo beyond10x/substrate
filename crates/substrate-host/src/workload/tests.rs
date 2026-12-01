@@ -11,7 +11,7 @@ use parking_lot::Mutex;
 use substrate_wire::{
     AppliedNetwork, ImageRef, MAX_WORKLOAD_CONSECUTIVE_RESTARTS, WORKLOAD_BACKOFF_BASE_MS,
     WORKLOAD_BACKOFF_MAX_MS, WORKLOAD_STABLE_MS, WORKLOAD_STOP_GRACE_MS, WorkloadApplied,
-    WorkloadLogStream,
+    WorkloadLogStream, WorkloadStop, WorkloadStopSignal,
 };
 use tokio::time::Instant;
 
@@ -25,7 +25,7 @@ use crate::DriverError;
 /// One call a fake made, and when, on the paused clock, from the fake's creation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Call {
-    Term,
+    Term(WorkloadStopSignal),
     Kill,
     Empty(bool),
     Remove,
@@ -94,11 +94,13 @@ impl RunControl for FakeRun {
             cgroup: "substrate-wl_1-1".to_owned(),
             network: AppliedNetwork::None,
             capability_snapshot: format!("sha256:{}", "7".repeat(64)),
+            user: None,
+            stop: None,
         }
     }
 
-    fn terminate(&self) -> Result<(), DriverError> {
-        self.record(Call::Term);
+    fn terminate(&self, signal: WorkloadStopSignal) -> Result<(), DriverError> {
+        self.record(Call::Term(signal));
         if self.leaves_on_term {
             self.exit(143);
         }
@@ -295,17 +297,14 @@ fn a_failed_image_view_probe_publishes_no_workload_fact() {
 #[tokio::test(start_paused = true)]
 async fn a_stop_kills_the_cgroup_only_after_workload_stop_grace_ms() {
     let occupied = FakeRun::new(false);
-    stop_run(
-        occupied.as_ref(),
-        Duration::from_millis(WORKLOAD_STOP_GRACE_MS),
-    )
-    .await
-    .expect("the stop ends");
+    stop_run(occupied.as_ref(), WorkloadStop::default())
+        .await
+        .expect("the stop ends");
     let calls = occupied.calls();
     let grace = Duration::from_millis(WORKLOAD_STOP_GRACE_MS);
     assert_eq!(
         calls.first(),
-        Some(&(Call::Term, Duration::ZERO)),
+        Some(&(Call::Term(WorkloadStopSignal::Term), Duration::ZERO)),
         "{calls:?}"
     );
     let kills = calls
@@ -338,12 +337,9 @@ async fn a_stop_kills_the_cgroup_only_after_workload_stop_grace_ms() {
 #[tokio::test(start_paused = true)]
 async fn a_stop_of_a_run_that_leaves_on_sigterm_never_kills() {
     let polite = FakeRun::new(true);
-    stop_run(
-        polite.as_ref(),
-        Duration::from_millis(WORKLOAD_STOP_GRACE_MS),
-    )
-    .await
-    .expect("the stop ends");
+    stop_run(polite.as_ref(), WorkloadStop::default())
+        .await
+        .expect("the stop ends");
     assert!(
         !polite.calls().iter().any(|(call, _)| *call == Call::Kill),
         "{:?}",
@@ -452,12 +448,21 @@ async fn a_stopped_run_is_observed_stopped_and_not_ended() {
     let backend = Arc::new(FakeBackend::default());
     let supervisor = WorkloadSupervisor::new(Arc::clone(&backend) as Arc<dyn RunBackend>);
     supervisor.start(&run(1)).await.expect("the run starts");
-    let end = supervisor.stop("wl_1").await.expect("the stop ends");
+    let end = supervisor
+        .stop("wl_1", WorkloadStop::default())
+        .await
+        .expect("the stop ends");
     assert_eq!(end.map(|end| end.code), Some(Some(143)));
     tokio::time::sleep(Duration::from_millis(50)).await;
     settle().await;
     assert_eq!(supervisor.observe("wl_1"), WorkloadObservation::Stopped);
-    assert_eq!(supervisor.stop("wl_1").await.expect("a second stop"), None);
+    assert_eq!(
+        supervisor
+            .stop("wl_1", WorkloadStop::default())
+            .await
+            .expect("a second stop"),
+        None
+    );
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -545,7 +550,13 @@ async fn a_stop_in_the_backoff_starts_nothing() {
         .await
         .expect("the run starts");
     end_newest(&backend, &supervisor, status(1)).await;
-    assert_eq!(supervisor.stop("wl_1").await.expect("the stop ends"), None);
+    assert_eq!(
+        supervisor
+            .stop("wl_1", WorkloadStop::default())
+            .await
+            .expect("the stop ends"),
+        None
+    );
     assert_eq!(supervisor.observe("wl_1"), WorkloadObservation::Stopped);
     tokio::time::sleep(Duration::from_mins(5)).await;
     settle().await;
@@ -803,7 +814,7 @@ fn a_workload_run_carries_every_floor_flag_of_the_exec_command() {
     let input = crate::process::workload_run::exec_input(&run(7)).expect("the run's input");
     let sync = std::fs::File::open("/dev/null").expect("a barrier descriptor");
     let (command, seccomp) = runtime
-        .workload_command(&input, sync.as_raw_fd(), None, None, None)
+        .workload_command(&input, sync.as_raw_fd(), None, None, None, None)
         .expect("the run's argv builds");
     let argv = command
         .as_std()
@@ -829,6 +840,7 @@ fn a_workload_run_carries_every_floor_flag_of_the_exec_command() {
     assert!(window(&["--chdir", "/"]));
     assert!(window(&["--setenv", "GREETING", "hi"]));
     assert!(!argv.iter().any(|part| part == "/workspace"), "{argv:?}");
+    assert!(!argv.iter().any(|part| part == "--uid"), "{argv:?}");
     assert!(argv.ends_with(&[
         "/bin/probe".to_owned(),
         "say".to_owned(),

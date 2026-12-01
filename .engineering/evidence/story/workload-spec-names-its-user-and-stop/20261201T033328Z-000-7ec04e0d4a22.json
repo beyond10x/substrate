@@ -1,0 +1,12 @@
+{
+  "at": "2026-12-01T03:33:28Z",
+  "actor": "human:operator",
+  "artifact": "story:workload-spec-names-its-user-and-stop",
+  "kind": "story",
+  "revision": 7,
+  "change": {
+    "change": "evidence",
+    "kind": "approval",
+    "source": "acceptance critic, three rounds against slices A and B and the SDK client on main: every finding applied as written (bundle 0.35.0 named, the leader-signal defect found and every stop kind covered, an ids program with inside and host-side reads split, applied user and stop read on the real driver, the grace measured on the stop call, accept and refuse twins, named checker cases, a deploy vector with user and stop, the hash guard)"
+  }
+}
