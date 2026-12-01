@@ -1,0 +1,13 @@
+{
+  "at": "2026-12-01T03:10:07Z",
+  "actor": "human:operator",
+  "artifact": "story:a-workload-restarts-by-policy-and-ends-with-its-lease",
+  "kind": "story",
+  "revision": 9,
+  "change": {
+    "change": "evidence",
+    "kind": "test_result",
+    "source": "CI on substrate#324, merged 331992d9def8b5f2ff57c51bfafd4d35b1d040e0; main Gate run 46563858478 success",
+    "reference": "https://github.com/beyond10x/substrate/actions/runs/46563858478"
+  }
+}

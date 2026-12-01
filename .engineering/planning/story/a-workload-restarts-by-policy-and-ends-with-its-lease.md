@@ -2,7 +2,7 @@
 format: aep.planning-md/3
 id: story:a-workload-restarts-by-policy-and-ends-with-its-lease
 kind: story
-status: active
+status: implemented
 title: A workload restarts by its policy and ends with its lease
 summary: 'Consumer gap 1, second half: restart on-failure and always with back-off and failed, the restart route, lease_ttl, lease renewal and lease-expired, in the bundle after the first workload slice.'
 owner: substrate
@@ -51,10 +51,11 @@ scope:
   path: xtask/src/bundle.rs
 - confidence: inferred
   path: xtask/src/bundle/workloads.rs
-revision: 9
+revision: 10
 transitions:
 - {from: "draft", to: "proposed", at: "2026-12-01T00:53:20Z", actor: "human:operator", revision: 7}
 - {from: "proposed", to: "active", at: "2026-12-01T00:53:27Z", actor: "human:operator", revision: 8, decided_on: {"recorded":{"approval":1}}}
+- {from: "active", to: "implemented", at: "2026-12-01T03:10:41Z", actor: "human:operator", revision: 10, decided_on: {"recorded":{"test_result":1,"approval":1}}}
 ---
 # Story: a workload restarts by its policy and ends with its lease
 
