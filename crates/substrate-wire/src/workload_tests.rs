@@ -1,18 +1,18 @@
-//! The workload family of ADR 0056 (bundles `0.33.0` and `0.34.0`): the wire half.
+//! The workload family of ADR 0056 (bundles `0.33.0` to `0.35.0`): the wire half.
 
 use serde_json::json;
 
 use crate::{
     Event, EventCause, MAX_LEASE_TTL_MS, MAX_WORKLOAD_CONSECUTIVE_RESTARTS, MAX_WORKLOAD_ID_CHARS,
     MAX_WORKLOAD_LOG_BYTES, MAX_WORKLOAD_LOG_LINE_BYTES, MAX_WORKLOAD_LOG_READ_BYTES,
-    MAX_WORKLOADS_PER_DEPLOYMENT, MAX_WORKLOADS_PER_SUBJECT, MIN_LEASE_TTL_MS,
-    PROCESS_STOP_GRACE_MS, WORKLOAD_BACKOFF_BASE_MS, WORKLOAD_BACKOFF_MAX_MS,
-    WORKLOAD_CPU_OVER_CEILING, WORKLOAD_EVENT_TRANSITIONS, WORKLOAD_LIMIT, WORKLOAD_NAME_TAKEN,
-    WORKLOAD_NOT_FOUND, WORKLOAD_NOT_STOPPED, WORKLOAD_REFUSALS, WORKLOAD_STABLE_MS,
-    WORKLOAD_STOP_GRACE_MS, WORKLOAD_SUPERVISED_FACT, WORKLOAD_UNSERVED, WorkloadDeployInput,
-    WorkloadExitCause, WorkloadLastExit, WorkloadState, WorkloadTransition,
-    canonical_request_hash_v2, valid_workload_id, validate_workload_deploy, workload_backoff_ms,
-    workload_refusal,
+    MAX_WORKLOAD_STOP_GRACE_MS, MAX_WORKLOAD_USER_ID, MAX_WORKLOADS_PER_DEPLOYMENT,
+    MAX_WORKLOADS_PER_SUBJECT, MIN_LEASE_TTL_MS, PROCESS_STOP_GRACE_MS, WORKLOAD_BACKOFF_BASE_MS,
+    WORKLOAD_BACKOFF_MAX_MS, WORKLOAD_CPU_OVER_CEILING, WORKLOAD_EVENT_TRANSITIONS, WORKLOAD_LIMIT,
+    WORKLOAD_NAME_TAKEN, WORKLOAD_NOT_FOUND, WORKLOAD_NOT_STOPPED, WORKLOAD_REFUSALS,
+    WORKLOAD_STABLE_MS, WORKLOAD_STOP_GRACE_MS, WORKLOAD_SUPERVISED_FACT, WORKLOAD_UNSERVED,
+    WorkloadDeployInput, WorkloadExitCause, WorkloadLastExit, WorkloadState, WorkloadStopSignal,
+    WorkloadTransition, canonical_request_hash_v2, valid_workload_id, validate_workload_deploy,
+    workload_backoff_ms, workload_refusal,
 };
 
 fn deploy() -> serde_json::Value {
@@ -246,11 +246,11 @@ fn backoff_is_a_state_and_lease_expired_a_cause() {
     );
 }
 
-/// The deploy schema of bundle `0.34.0` and the wire crate's own check both hold `lease_ttl` to
+/// The deploy schema of bundle `0.35.0` and the wire crate's own check both hold `lease_ttl` to
 /// `MIN_LEASE_TTL_MS..=MAX_LEASE_TTL_MS`.
 fn lease_ttl_is_taken(lease_ttl: u64) -> bool {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../contracts/substrate-wire/0.34.0/schemas/inputs/workloads-deploy.json");
+        .join("../../contracts/substrate-wire/0.35.0/schemas/inputs/workloads-deploy.json");
     let schema: serde_json::Value = serde_json::from_slice(
         &std::fs::read(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display())),
     )
@@ -307,6 +307,174 @@ fn a_never_deploy_hashes_as_on_0_33_0() {
         assert_eq!(
             canonical_request_hash_v2("POST", "/v1/workloads", value, None).expect("hashes"),
             ON_0_33_0
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Bundle 0.35.0: the user a run is mapped to and the signal and grace that stop it (ADR 0059
+// decisions 5 and 6, ADR 0056 decision 5).
+// ---------------------------------------------------------------------------------------------
+
+/// A document of bundle `0.35.0`, read from its released bytes.
+fn bundle_0_35_0(path: &str) -> serde_json::Value {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../contracts/substrate-wire/0.35.0")
+        .join(path);
+    serde_json::from_slice(
+        &std::fs::read(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display())),
+    )
+    .unwrap_or_else(|error| panic!("{}: {error}", path.display()))
+}
+
+/// The schema of the deploy member at `pointer` in bundle `0.35.0`, a reference into
+/// `common.json` followed.
+fn deploy_member_0_35_0(pointer: &str) -> serde_json::Value {
+    let common = bundle_0_35_0("schemas/common.json");
+    let resolved = |schema: serde_json::Value| {
+        let mut schema = schema;
+        while let Some(reference) = schema.get("$ref").and_then(serde_json::Value::as_str) {
+            let target = reference
+                .strip_prefix("../common.json#")
+                .or_else(|| reference.strip_prefix('#'))
+                .unwrap_or_else(|| panic!("a reference outside common.json: {reference}"));
+            schema = common
+                .pointer(target)
+                .unwrap_or_else(|| panic!("{reference} names no definition"))
+                .clone();
+        }
+        schema
+    };
+    let mut schema = resolved(bundle_0_35_0("schemas/inputs/workloads-deploy.json"));
+    for segment in pointer.split('/').skip(1) {
+        let next = schema
+            .get(segment)
+            .unwrap_or_else(|| panic!("the deploy schema has no {segment} at {pointer}: {schema}"))
+            .clone();
+        schema = resolved(next);
+    }
+    schema
+}
+
+/// Whether the integer schema `member` takes `value`.
+fn integer_schema_takes(member: &serde_json::Value, value: u64) -> bool {
+    assert_eq!(member["type"], "integer", "{member}");
+    member["minimum"].as_u64().is_some_and(|min| value >= min)
+        && member["maximum"].as_u64().is_some_and(|max| value <= max)
+}
+
+/// Whether the deploy of bundle `0.35.0` and the wire crate both take `deploy()` with `member`
+/// set to `value`; they must agree, and a refusal of a deploy that parses names `address`.
+fn deploy_is_taken(
+    member: &str,
+    value: serde_json::Value,
+    schema_takes: bool,
+    address: &str,
+) -> bool {
+    let mut raw = deploy();
+    raw[member] = value;
+    let value = raw[member].clone();
+    let wire_takes = parse(raw.clone()).is_ok_and(|input| {
+        validate_workload_deploy(&input).is_ok()
+            && serde_json::to_value(&input).expect("serializes") == raw
+    });
+    assert_eq!(
+        schema_takes, wire_takes,
+        "{member} {value}: the 0.35.0 schema and the wire crate disagree"
+    );
+    if !wire_takes && let Ok(input) = parse(raw) {
+        assert_eq!(
+            validate_workload_deploy(&input),
+            Err(address),
+            "{member} {value}"
+        );
+    }
+    wire_takes
+}
+
+/// `stop.grace_ms` is taken from 0 to [`MAX_WORKLOAD_STOP_GRACE_MS`] (300,000) and refused above,
+/// by the `0.35.0` deploy schema and by the wire crate alike.
+#[test]
+fn a_deploy_takes_grace_300000_and_refuses_300001() {
+    assert_eq!(MAX_WORKLOAD_STOP_GRACE_MS, 300_000);
+    let member = deploy_member_0_35_0("/properties/stop/properties/grace_ms");
+    for grace in [0, 300_000, 300_001] {
+        let taken = deploy_is_taken(
+            "stop",
+            json!({ "grace_ms": grace }),
+            integer_schema_takes(&member, grace),
+            "stop.grace_ms",
+        );
+        assert_eq!(taken, grace <= 300_000, "{grace}");
+    }
+}
+
+/// `user.uid` and `user.gid` are each taken from 0 to 4,294,967,294 and refused at
+/// 4,294,967,295, which no run is mapped to.
+#[test]
+fn a_deploy_takes_uid_4294967294_and_refuses_4294967295() {
+    assert_eq!(MAX_WORKLOAD_USER_ID, 4_294_967_294);
+    for id in ["uid", "gid"] {
+        let member = deploy_member_0_35_0(&format!("/properties/user/properties/{id}"));
+        for value in [0_u64, 4_294_967_294, 4_294_967_295] {
+            let mut user = json!({ "uid": 4321, "gid": 4321 });
+            user[id] = json!(value);
+            let taken = deploy_is_taken(
+                "user",
+                user,
+                integer_schema_takes(&member, value),
+                if id == "uid" { "user.uid" } else { "user.gid" },
+            );
+            assert_eq!(taken, value <= 4_294_967_294, "{id} {value}");
+        }
+    }
+}
+
+/// `stop.signal` is one of the six signals of the slice: `SIGUSR2` is taken, `SIGKILL` refused.
+#[test]
+fn a_deploy_takes_sigusr2_and_refuses_sigkill() {
+    let member = deploy_member_0_35_0("/properties/stop/properties/signal");
+    let six = json!([
+        "SIGTERM", "SIGINT", "SIGQUIT", "SIGHUP", "SIGUSR1", "SIGUSR2"
+    ]);
+    assert_eq!(member["enum"], six, "{member}");
+    assert_eq!(
+        serde_json::to_value(WorkloadStopSignal::ALL).expect("serializes"),
+        six
+    );
+    for (signal, taken) in [("SIGUSR2", true), ("SIGKILL", false)] {
+        let schema_takes = member["enum"]
+            .as_array()
+            .is_some_and(|signals| signals.contains(&json!(signal)));
+        assert_eq!(
+            deploy_is_taken(
+                "stop",
+                json!({ "signal": signal }),
+                schema_takes,
+                "stop.signal"
+            ),
+            taken,
+            "{signal}"
+        );
+    }
+}
+
+/// A regression guard: a deploy without `user` and `stop` hashes as it did on bundle `0.34.0`.
+/// The literal was computed on main at `331992d9d`, before bundle `0.35.0`, by
+/// `canonical_request_hash_v2` of the raw deploy and of its typed form.
+#[test]
+fn a_deploy_without_user_or_stop_hashes_as_on_0_34_0() {
+    const ON_0_34_0: &str = "1fa29dafb28eb4200c459a5d230b8e3720aaf58a99af3ca2d89de7e6abe1dcbd";
+    let mut raw = deploy();
+    raw["cwd"] = json!("/srv");
+    raw["restart"] = json!("on-failure");
+    raw["lease_ttl"] = json!(60_000);
+    let typed = serde_json::to_value(parse(raw.clone()).expect("parses")).expect("serializes");
+    assert_eq!(typed, raw, "the typed form adds no member");
+    for value in [&raw, &typed] {
+        assert_eq!(
+            canonical_request_hash_v2("POST", "/v1/workloads", value, None).expect("hashes"),
+            ON_0_34_0
         );
     }
 }

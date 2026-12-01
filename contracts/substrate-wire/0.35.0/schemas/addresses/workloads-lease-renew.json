@@ -1,0 +1,15 @@
+{
+  "$id": "urn:b10x:substrate-wire:0.35.0:address:workloads-lease-renew",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "workload_id": {
+      "$ref": "../common.json#/$defs/workload-id"
+    }
+  },
+  "required": [
+    "workload_id"
+  ],
+  "title": "workloads-lease-renew normalized route address",
+  "type": "object"
+}

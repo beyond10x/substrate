@@ -1,0 +1,23 @@
+{
+  "$schema": "schemas/compatibility.json",
+  "client_visible_changes": [
+    "0.35.0 adds no route and preserves the 60 routes of 0.34.0 (ADR 0059 decisions 5 and 6, ADR 0056 decision 5). A deploy may name the user its run is mapped to and the signal and grace that stop it, on a tar image and on every later kind of image. A deploy without user and stop serializes and hashes as on 0.34.0.",
+    "A deploy's optional user is {uid, gid}, each an integer of 0 to MAX_WORKLOAD_USER_ID (4294967294). The run then sees that one uid and one gid, each mapped to the daemon's own in one line of length 1: the host-side /proc/<pid>/uid_map of the program reads <uid> <daemon uid> 1. Inside the run /proc/self/uid_map reads <uid> 0 1, because the run's /dev makes bubblewrap nest a second user namespace whose uid 0 is the daemon's. Without user the run keeps the daemon's own ids, as before.",
+    "A deploy's optional stop is {signal, grace_ms}, each optional. The signal is SIGTERM, SIGINT, SIGQUIT, SIGHUP, SIGUSR1 or SIGUSR2, SIGTERM when absent; the grace is an integer of 0 to MAX_WORKLOAD_STOP_GRACE_MS (300000) milliseconds, WORKLOAD_STOP_GRACE_MS (10000) when absent. Every stop of the workload (the stop route, the stop of the restart route, a lease expiry and the stop of a policy restart's run that a stop overtook) delivers the signal to every member of the run's cgroup but the bubblewrap leader, so the program's own handler runs, waits the grace for the cgroup to empty, then kills it with cgroup.kill.",
+    "The applied record of a run states the user it is mapped to and the stop that ends it, the defaults included; a record of a run started before 0.35.0 states neither. A user id, a grace or a signal out of its range is request.schema-invalid (422), step 1 of ADR 0056 decision 10, before the fact is asked, each with a vector; a deploy with a user and a stop and its accepted answer have a vector too."
+  ],
+  "contract": "substrate-wire",
+  "development_constraints": [
+    "This development bundle is contract-execution-ready but cannot satisfy a stable dependency.",
+    "Passing the bundle gate proves bundle integrity; it does not claim producer or host-driver conformance.",
+    "No compatibility promise begins before a signed stable release."
+  ],
+  "request_policy": "closed",
+  "response_policy": "closed-route-selected-envelopes",
+  "status": "development",
+  "supported_api_majors": [
+    1,
+    2
+  ],
+  "version": "0.35.0"
+}

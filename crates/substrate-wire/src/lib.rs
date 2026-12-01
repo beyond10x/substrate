@@ -15,9 +15,9 @@ pub const API_VERSION: &str = "v1";
 ///
 /// This is the SHA-256 of the inner immutable `bundle.json`, not the outer OCI manifest digest.
 /// Moving either member is an explicit coordinated promotion (Atlas ADR 0019).
-pub const ADVERTISED_CONTRACT_BUNDLE: &str = "substrate-wire/0.34.0";
+pub const ADVERTISED_CONTRACT_BUNDLE: &str = "substrate-wire/0.35.0";
 pub const ADVERTISED_CONTRACT_BUNDLE_SHA256: &str =
-    "5f3f207a1c1702a59031cd999b52aa52d4ba4a3ca1aca298df915a65acf36dcc";
+    "904fa415fb82ad5b65a4df861a43cb910c871688297e12b6914977fd2c207390";
 pub const MAX_FILE_BYTES: u64 = 1_048_576;
 /// Most characters of `old_text` and `new_text` in a v2 file edit and of `text` in a line-patch
 /// edit: the `maxLength` their input schemas publish, which JSON Schema counts in characters, not
@@ -2890,10 +2890,11 @@ mod workload_types;
 pub use workload_types::{
     MAX_WORKLOAD_ARGV_ITEM_BYTES, MAX_WORKLOAD_ARGV_ITEMS, MAX_WORKLOAD_CWD_BYTES,
     MAX_WORKLOAD_ENV_ITEMS, MAX_WORKLOAD_ENV_VALUE_BYTES, MAX_WORKLOAD_NAME_BYTES,
-    WORKLOAD_EVENT_TRANSITIONS, WORKLOAD_REFUSALS, Workload, WorkloadAbsence, WorkloadApplied,
-    WorkloadDeployInput, WorkloadDesired, WorkloadExitCause, WorkloadLastExit, WorkloadLimits,
-    WorkloadList, WorkloadLogLine, WorkloadLogStream, WorkloadLogs, WorkloadObserved,
-    WorkloadRefusal, WorkloadRestart, WorkloadState, WorkloadTransition, valid_workload_id,
+    MAX_WORKLOAD_USER_ID, WORKLOAD_EVENT_TRANSITIONS, WORKLOAD_REFUSALS, Workload, WorkloadAbsence,
+    WorkloadApplied, WorkloadDeployInput, WorkloadDesired, WorkloadExitCause, WorkloadLastExit,
+    WorkloadLimits, WorkloadList, WorkloadLogLine, WorkloadLogStream, WorkloadLogs,
+    WorkloadObserved, WorkloadRefusal, WorkloadRestart, WorkloadState, WorkloadStop,
+    WorkloadStopSignal, WorkloadStopSpec, WorkloadTransition, WorkloadUser, valid_workload_id,
     validate_workload_deploy, workload_backoff_ms, workload_env_name_is_valid, workload_refusal,
 };
 
@@ -3141,7 +3142,7 @@ pub const PROCESS_RETAIN_ENDED_COUNT: u64 = 256;
 /// The grace between `SIGTERM` to every cgroup member and `cgroup.kill` on every stop (S3).
 pub const PROCESS_STOP_GRACE_MS: u64 = 10_000;
 
-// The workload family of ADR 0056 (bundles `0.33.0` and `0.34.0`).
+// The workload family of ADR 0056 (bundles `0.33.0` to `0.35.0`).
 
 /// The capability fact of ADR 0056 decision 1: the exec confinement facts were proved and a
 /// throwaway image-view run succeeded.
@@ -3150,9 +3151,12 @@ pub const WORKLOAD_SUPERVISED_FACT: &str = "workload.supervised";
 pub const WORKLOAD_ID_PREFIX: &str = "wl_";
 /// The most characters of a workload id.
 pub const MAX_WORKLOAD_ID_CHARS: usize = 32;
-/// The grace between `SIGTERM` to the run's cgroup and `cgroup.kill` on a stop: the host process
-/// grace, [`PROCESS_STOP_GRACE_MS`].
+/// The grace between the stop signal to the run's cgroup and `cgroup.kill` when the spec names
+/// none: the host process grace, [`PROCESS_STOP_GRACE_MS`] (ADR 0056 decision 5).
 pub const WORKLOAD_STOP_GRACE_MS: u64 = PROCESS_STOP_GRACE_MS;
+/// The longest grace a workload spec may name for its stop, in milliseconds (ADR 0059 decision
+/// 6, bundle `0.35.0`).
+pub const MAX_WORKLOAD_STOP_GRACE_MS: u64 = 300_000;
 /// The first back-off of ADR 0056 decision 5 (W4).
 pub const WORKLOAD_BACKOFF_BASE_MS: u64 = 1_000;
 /// The longest back-off of ADR 0056 decision 5 (W4).
@@ -7437,8 +7441,8 @@ mod tests {
         let version = ADVERTISED_CONTRACT_BUNDLE
             .strip_prefix("substrate-wire/")
             .expect("advertised contract prefix");
-        assert_eq!(version, "0.34.0", "the reviewed promotion target moved");
-        let bytes = include_bytes!("../../../contracts/substrate-wire/0.34.0/bundle.json");
+        assert_eq!(version, "0.35.0", "the reviewed promotion target moved");
+        let bytes = include_bytes!("../../../contracts/substrate-wire/0.35.0/bundle.json");
         assert_eq!(
             hex::encode(Sha256::digest(bytes)),
             ADVERTISED_CONTRACT_BUNDLE_SHA256

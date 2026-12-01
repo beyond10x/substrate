@@ -6,7 +6,9 @@
 //! What differs from an exec, and only this: the cgroup is named from the workload id and the
 //! run counter and its `cpu.max` is the rate `cpu_millicores` names; there is no workspace, no
 //! timeout and no cumulative CPU budget (W9); the program starts in the spec's `cwd`, `/` by
-//! default; and its output goes to the workload's ring, line by line.
+//! default; its output goes to the workload's ring, line by line; it runs as the spec's `user`
+//! where the spec names one, that one uid and gid mapped to the daemon's own (ADR 0059 decision
+//! 5); and a stop signals every member of its cgroup but the bubblewrap leader (decision 6).
 
 use std::os::unix::process::CommandExt as _;
 use std::os::unix::process::ExitStatusExt as _;
@@ -119,7 +121,7 @@ impl Cgroup {
 
 impl ProcessRuntime {
     /// The bubblewrap command of a workload run of `input`: the exec's own `command`, with no
-    /// workspace, no capsule, no slot, no list and no terminal.
+    /// workspace, no capsule, no slot, no list and no terminal, and `--uid`/`--gid` of `user`.
     pub(crate) fn workload_command(
         &self,
         input: &ExecStartInput,
@@ -127,6 +129,7 @@ impl ProcessRuntime {
         resolution: Option<&crate::egress::GeneratedResolution>,
         info_fd: Option<std::os::fd::RawFd>,
         image: Option<&crate::image::view::ImageView>,
+        user: Option<substrate_wire::WorkloadUser>,
     ) -> Result<(tokio::process::Command, std::fs::File), DriverError> {
         let slots = crate::secrets::SecretSlotSet::acquire(&[], &[])?;
         self.command_with(
@@ -144,6 +147,7 @@ impl ProcessRuntime {
             &[],
             None,
             image,
+            user,
         )
     }
 
@@ -225,6 +229,7 @@ impl ProcessRuntime {
                 resolution.as_ref(),
                 info_fd,
                 Some(&image_view),
+                run.spec.user,
             )
             .map_err(contained)?;
         let write_fd = std::os::fd::AsRawFd::as_raw_fd(&sync_write);
@@ -295,6 +300,7 @@ impl ProcessRuntime {
             return Err(contained(error));
         }
         drop(sync_write);
+        let leader = child.id();
         let applied = substrate_wire::WorkloadApplied {
             image: substrate_wire::ImageRef {
                 digest: image_hold.digest(),
@@ -305,6 +311,17 @@ impl ProcessRuntime {
                 .as_ref()
                 .map_or(substrate_wire::AppliedNetwork::None, super::applied_network),
             capability_snapshot: run.capability_snapshot.clone(),
+            // Without a user the run keeps the daemon's own ids, which the record states too.
+            user: Some(
+                run.spec
+                    .user
+                    .unwrap_or_else(|| substrate_wire::WorkloadUser {
+                        // SAFETY: getuid and getgid cannot fail and touch no memory.
+                        uid: unsafe { libc::getuid() },
+                        gid: unsafe { libc::getgid() },
+                    }),
+            ),
+            stop: Some(run.spec.stop_or_default()),
         };
         let (end_sender, end) = watch::channel(None);
         let stdout = child.stdout.take();
@@ -331,6 +348,7 @@ impl ProcessRuntime {
         });
         Ok(Arc::new(HostRun {
             cgroup,
+            leader,
             applied,
             end,
             held: parking_lot::Mutex::new(Some(Held {
@@ -380,6 +398,9 @@ struct Held {
 
 struct HostRun {
     cgroup: Cgroup,
+    /// The bubblewrap leader, which a stop never signals: its death ends the program through
+    /// `--die-with-parent` before the program's own handler runs.
+    leader: Option<u32>,
     applied: substrate_wire::WorkloadApplied,
     end: watch::Receiver<Option<std::io::Result<std::process::ExitStatus>>>,
     held: parking_lot::Mutex<Option<Held>>,
@@ -391,8 +412,8 @@ impl RunControl for HostRun {
         self.applied.clone()
     }
 
-    fn terminate(&self) -> Result<(), DriverError> {
-        match self.cgroup.signal_all(substrate_wire::Signal::Term, None) {
+    fn terminate(&self, signal: substrate_wire::WorkloadStopSignal) -> Result<(), DriverError> {
+        match self.cgroup.signal_number_all(signal.number(), self.leader) {
             Err(_) if self.cgroup.removed() => Ok(()),
             other => other,
         }
@@ -536,5 +557,66 @@ impl RunBackend for HostRuns {
         log: Arc<parking_lot::Mutex<WorkloadLog>>,
     ) -> Result<Spawned, DriverError> {
         self.runtime.spawn_workload(run, log)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::process::ExitStatusExt as _;
+
+    use substrate_wire::WorkloadStopSignal;
+
+    use super::{Cgroup, HostRun, RunControl as _};
+
+    /// A process of the case that sleeps until a signal ends it.
+    fn sleeper() -> std::process::Child {
+        std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("a sleeping process")
+    }
+
+    /// Story `workload-spec-names-its-user-and-stop` § 2 item 7: the stop's signal reaches every
+    /// member of the run's cgroup but the bubblewrap leader, whose death would end the program
+    /// through `--die-with-parent` before its own handler ran. The cgroup is a directory of the
+    /// case whose `cgroup.procs` names a leader and two members, each a real process.
+    #[test]
+    fn a_stop_signals_every_member_but_the_leader() {
+        let directory = tempfile::tempdir().expect("a directory");
+        let (mut leader, mut first, mut second) = (sleeper(), sleeper(), sleeper());
+        std::fs::write(
+            directory.path().join("cgroup.procs"),
+            format!("{}\n{}\n{}\n", leader.id(), first.id(), second.id()),
+        )
+        .expect("the fake cgroup's members");
+        let (_ended, end) = tokio::sync::watch::channel(None);
+        let run = HostRun {
+            cgroup: Cgroup::at(directory.path().to_owned(), "substrate-wl_1-1".to_owned()),
+            leader: Some(leader.id()),
+            applied: substrate_wire::WorkloadApplied {
+                image: substrate_wire::ImageRef {
+                    digest: format!("sha256:{}", "a".repeat(64)),
+                },
+                run: 1,
+                cgroup: "substrate-wl_1-1".to_owned(),
+                network: substrate_wire::AppliedNetwork::None,
+                capability_snapshot: format!("sha256:{}", "7".repeat(64)),
+                user: None,
+                stop: None,
+            },
+            end,
+            held: parking_lot::Mutex::new(None),
+        };
+        run.terminate(WorkloadStopSignal::Int)
+            .expect("the members are signalled");
+        for member in [&mut first, &mut second] {
+            let status = member.wait().expect("the member ends");
+            assert_eq!(status.signal(), Some(libc::SIGINT), "{status:?}");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let leader_status = leader.try_wait().expect("the leader's state");
+        let _ = leader.kill();
+        let _ = leader.wait();
+        assert_eq!(leader_status, None, "the leader was signalled");
     }
 }

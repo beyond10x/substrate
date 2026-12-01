@@ -1,0 +1,6 @@
+{
+  "$id": "urn:b10x:substrate-wire:0.35.0:result:workloads-start",
+  "$ref": "../resource.json#/$defs/workload",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "workloads-start operation result"
+}

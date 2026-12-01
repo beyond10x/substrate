@@ -3622,6 +3622,7 @@ impl ProcessRuntime {
             writable_roots,
             gate,
             image,
+            None,
         )
     }
 
@@ -3645,6 +3646,7 @@ impl ProcessRuntime {
         writable_roots: &[crate::writable_roots::PinnedWritableRoot],
         gate: Option<&GateStart>,
         image: Option<&crate::image::view::ImageView>,
+        user: Option<substrate_wire::WorkloadUser>,
     ) -> Result<(Command, File), DriverError> {
         // Above the slot range, close-on-exec: a slot declared at the profile's original number
         // would otherwise become the program bubblewrap installs. `start` clears the flag in the
@@ -3695,6 +3697,16 @@ impl ProcessRuntime {
             }
         }
         command.args(USER_NAMESPACE_ARGV);
+        // A workload's user (ADR 0059 decision 5): the namespace maps that one uid and gid to the
+        // daemon's own, one line of length 1 each, and the program runs as them.
+        if let Some(user) = user {
+            command.args([
+                "--uid".to_owned(),
+                user.uid.to_string(),
+                "--gid".to_owned(),
+                user.gid.to_string(),
+            ]);
+        }
         command.args([
             "--unshare-ipc",
             "--unshare-pid",
@@ -5386,6 +5398,16 @@ impl Cgroup {
         signal: Signal,
         excluded_pid: Option<u32>,
     ) -> Result<(), DriverError> {
+        self.signal_number_all(signal.number(), excluded_pid)
+    }
+
+    /// Delivers the signal numbered `number` to every member of this cgroup but `excluded_pid`.
+    /// The number comes from a closed enum of the wire crate, never from a request's raw value.
+    pub(crate) fn signal_number_all(
+        &self,
+        number: libc::c_int,
+        excluded_pid: Option<u32>,
+    ) -> Result<(), DriverError> {
         let processes =
             std::fs::read_to_string(self.path.join("cgroup.procs")).map_err(|error| {
                 DriverError::failed(
@@ -5401,11 +5423,11 @@ impl Cgroup {
                 continue;
             }
             // SAFETY: kill is called with a kernel-provided pid and a closed signal enum.
-            let result = unsafe { libc::kill(pid, signal.number()) };
+            let result = unsafe { libc::kill(pid, number) };
             if result != 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH) {
                 return Err(DriverError::failed(
                     "exec.signal-failed",
-                    format!("signal {} failed", signal.number()),
+                    format!("signal {number} failed"),
                 ));
             }
         }

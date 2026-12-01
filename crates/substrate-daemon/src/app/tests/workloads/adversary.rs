@@ -99,6 +99,8 @@ async fn adversary_a_restart_route_counts_a_policy_restart_no_round_saw() {
                 cgroup: format!("substrate-{id}-2"),
                 network: substrate_wire::AppliedNetwork::None,
                 capability_snapshot: format!("sha256:{}", "7".repeat(64)),
+                user: None,
+                stop: None,
             },
         },
     );

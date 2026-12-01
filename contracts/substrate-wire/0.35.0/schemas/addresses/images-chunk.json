@@ -1,0 +1,15 @@
+{
+  "$id": "urn:b10x:substrate-wire:0.35.0:address:images-chunk",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "digest": {
+      "$ref": "../common.json#/$defs/digest"
+    }
+  },
+  "required": [
+    "digest"
+  ],
+  "title": "images-chunk normalized route address",
+  "type": "object"
+}

@@ -579,6 +579,8 @@ mod tests {
             aperture: None,
             apertures: Vec::new(),
             lease_ttl: None,
+            user: None,
+            stop: None,
         };
         WorkloadRow {
             workload: substrate_wire::Workload {

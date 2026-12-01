@@ -19,7 +19,7 @@ scope:
   path: scripts/delegated-lane.sh
 - confidence: cited
   path: scripts/gate.sh
-revision: 8
+revision: 9
 transitions:
 - {from: "draft", to: "proposed", at: "2026-12-01T03:33:28Z", actor: "human:operator", revision: 7}
 - {from: "proposed", to: "active", at: "2026-12-01T03:33:28Z", actor: "human:operator", revision: 8, decided_on: {"recorded":{"approval":1}}}
@@ -58,7 +58,13 @@ fills them from an image config.
   `crates/substrate-host/src/process.rs:77`); no `--uid` or `--gid` is passed.
 - Under `--disable-userns` a run started with `--uid N` reads `N N 1` in its own
   `/proc/self/uid_map`; the daemon's uid appears only in the host-side `/proc/<pid>/uid_map` of the
-  program's pid (bubblewrap 0.13.0, probed by the acceptance critic on 2026-11-30).
+  program's pid (bubblewrap 0.13.0, probed by the acceptance critic on 2026-11-30). Corrected
+  2026-12-01 by the implementation: that probe ran without `--dev`. A workload's command passes
+  `--dev /dev` (`crates/substrate-host/src/process.rs:3727`, the exec's confinement), and with it
+  bubblewrap nests a second user namespace in which the first maps uid 0, so the run reads
+  `N 0 1` (probed with bubblewrap 0.13.0: `4321 4321 1` without `--dev`, `4321 0 1` with it). The
+  host-side read of § 1 item 2 stays the check that the run maps one id to the daemon's; the
+  confinement is unchanged.
 - `IMAGE_PROGRAM` (`test-support/image_archive.rs`) has `say`, `cat` and `sleep`. A program that
   ends removes its cgroup with its run (`crates/substrate-host/src/workload/mod.rs:535-540`), so a
   host-side read needs a program that stays alive.
@@ -143,7 +149,7 @@ signals the leader.
 ### 1. User
 
 1. Delegated: a workload of `ids` with `user: {uid: 4321, gid: 4321}` holds in its log ring the
-   lines `Uid:` and `Gid:` with 4321 as every field, and one `uid_map` line `4321 4321 1`. Runner
+   lines `Uid:` and `Gid:` with 4321 as every field, and one `uid_map` line `4321 0 1` (§ Found). Runner
    line `runtime workloads user seen inside: executed`.
 2. Delegated: for the same running workload, the test finds in `cgroup.procs` of its
    `applied.cgroup` the pid whose `/proc/<pid>/comm` is `probe` (the program, not the bubblewrap

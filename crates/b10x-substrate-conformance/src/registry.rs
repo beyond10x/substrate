@@ -10,13 +10,13 @@ use serde::Deserialize;
 use serde_json::Value;
 
 /// The contract pair this runner pins, independently of the wire crate's advertised constant.
-pub const PINNED_CONTRACT: &str = "substrate-wire/0.34.0";
+pub const PINNED_CONTRACT: &str = "substrate-wire/0.35.0";
 /// The bundle digest of [`PINNED_CONTRACT`].
-pub const PINNED_SHA256: &str = "5f3f207a1c1702a59031cd999b52aa52d4ba4a3ca1aca298df915a65acf36dcc";
+pub const PINNED_SHA256: &str = "904fa415fb82ad5b65a4df861a43cb910c871688297e12b6914977fd2c207390";
 
-const OPERATIONS: &str = include_str!("../../../contracts/substrate-wire/0.34.0/operations.json");
+const OPERATIONS: &str = include_str!("../../../contracts/substrate-wire/0.35.0/operations.json");
 const HOSTED_ADMISSION: &str =
-    include_str!("../../../contracts/substrate-wire/0.34.0/hosted-admission.json");
+    include_str!("../../../contracts/substrate-wire/0.35.0/hosted-admission.json");
 
 #[derive(Debug, Deserialize)]
 struct OperationsDocument {
@@ -220,7 +220,7 @@ mod tests {
             .filter(|operation| operation.id.starts_with("process."))
             .collect();
         assert_eq!(process.len(), 8, "design 31 § 3 step 5 names eight");
-        assert!(PINNED_CONTRACT.ends_with("/0.34.0"));
+        assert!(PINNED_CONTRACT.ends_with("/0.35.0"));
     }
 
     #[test]

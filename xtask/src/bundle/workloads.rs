@@ -71,6 +71,42 @@ const POLICY_REFUSAL_VECTORS: [(&str, &str, Option<&str>); 2] = [
     ),
 ];
 
+/// The bundle of the user a run is mapped to and the signal and grace that stop it.
+const STOP_VERSION: &str = "0.35.0";
+/// The routes of `0.34.0`, which `0.35.0` preserves.
+const ROUTES_OF_0_34_0: u64 = ROUTES_OF_0_33_0 + POLICY_ADDED_ROUTES;
+/// The routes `0.35.0` adds.
+const STOP_ADDED_ROUTES: u64 = 0;
+/// The vector of a deploy that names a user and a stop, and its accepted answer.
+const STOP_DEPLOY_VECTOR: &str = "vectors/http/workload-deploy-user-and-stop.json";
+/// The vector of each refusal of the shape `0.35.0` adds: its path, the address it answers at
+/// and the recorded state of its operation.
+const STOP_REFUSAL_VECTORS: [(&str, &str, Option<&str>); 3] = [
+    (
+        "vectors/http/workload-deploy-stop-grace-over-its-bound-is-schema-invalid.json",
+        "stop.grace_ms",
+        Some("refused"),
+    ),
+    (
+        "vectors/http/workload-deploy-user-id-over-its-bound-is-schema-invalid.json",
+        "user.uid",
+        Some("refused"),
+    ),
+    (
+        "vectors/http/workload-deploy-stop-signal-off-its-six-is-schema-invalid.json",
+        "input",
+        Some("refused"),
+    ),
+];
+/// The coverage requirement the vectors of `0.35.0` are evidence of.
+const STOP_REQUIREMENT: &str = "workload.user-and-stop";
+/// The refusal of a request whose shape the closed schema does not admit, as the daemon answers it.
+const SCHEMA_INVALID: (&str, u16, &str) = (
+    "request.schema-invalid",
+    422,
+    "Request does not match the closed operation schema.",
+);
+
 /// The coverage requirements every route and refusal vector of this module is evidence of.
 const ROUTES_REQUIREMENT: &str = "workload.routes";
 const REFUSALS_REQUIREMENT: &str = "workload.refusals";
@@ -190,6 +226,16 @@ pub(super) fn policy_applies_to(version: &str) -> bool {
     at_least(version, (0, 34, 0))
 }
 
+/// Whether `version` is the bundle that introduced the user and the stop: `0.35.0` only.
+pub(super) fn binds_stop(version: &str) -> bool {
+    version == STOP_VERSION
+}
+
+/// Whether the user and the stop bind `version`: `0.35.0` and every later bundle.
+pub(super) fn stop_applies_to(version: &str) -> bool {
+    at_least(version, (0, 35, 0))
+}
+
 fn at_least(version: &str, floor: (u64, u64, u64)) -> bool {
     let mut parts = version.split('.').map(str::parse::<u64>);
     match (parts.next(), parts.next(), parts.next(), parts.next()) {
@@ -216,6 +262,327 @@ pub(super) fn check(version: &str, released: &Tree, failures: &mut Vec<String>) 
                 .expect("the wire crate publishes the row");
             check_refusal_vector(released, &not_found, path, address, recorded, failures);
             check_covers(released, path, failures);
+        }
+    }
+    if stop_applies_to(version) {
+        check_user(released, failures);
+        check_stop(released, failures);
+        check_applied_user_and_stop(released, failures);
+        check_stop_vectors(released, failures);
+    }
+}
+
+/// What only `0.35.0` states: its predecessor, its route counts, and the bounds and signals its
+/// client-visible changes state.
+pub(super) fn check_stop_introduction(released: &Tree, failures: &mut Vec<String>) {
+    if let Some(bundle) = json_at(released, BUNDLE, failures) {
+        for (member, expected) in [
+            ("predecessor", json!(POLICY_VERSION)),
+            ("kind", json!("additive-v1")),
+            ("adds_routes", json!(STOP_ADDED_ROUTES)),
+            ("preserves_routes", json!(ROUTES_OF_0_34_0)),
+        ] {
+            let stated = bundle.pointer(&format!("/compatibility/{member}"));
+            if stated != Some(&expected) {
+                failures.push(format!(
+                    "{BUNDLE}: compatibility.{member} is {}, and {STOP_VERSION} states {expected}",
+                    stated.unwrap_or(&Value::Null)
+                ));
+            }
+        }
+    }
+    let routes = operations(released, failures).len() as u64;
+    if routes != ROUTES_OF_0_34_0 + STOP_ADDED_ROUTES {
+        failures.push(format!(
+            "{OPERATIONS}: {routes} routes, and {STOP_VERSION} serves the {ROUTES_OF_0_34_0} of \
+             {POLICY_VERSION} and no more"
+        ));
+    }
+    check_stop_changes(released, failures);
+}
+
+/// One integer member of a schema held to the inclusive range `0..=maximum` of its wire
+/// constant: each mismatch is reported as `<what>.<member> is <stated>, and <constant> is <x>`.
+fn check_integer_range(
+    path: &str,
+    what: &str,
+    schema: Option<&Value>,
+    maximum: (u64, &str),
+    failures: &mut Vec<String>,
+) {
+    let Some(schema) = schema else {
+        failures.push(format!("{path}: names no {what}"));
+        return;
+    };
+    let (maximum, constant) = maximum;
+    for (member, expected, named) in [
+        ("type", json!("integer"), "the wire type"),
+        ("minimum", json!(0), "the least value"),
+        ("maximum", json!(maximum), constant),
+    ] {
+        let stated = schema.get(member);
+        if stated != Some(&expected) {
+            failures.push(format!(
+                "{path}: {what}.{member} is {}, and {named} is {expected}",
+                stated.unwrap_or(&Value::Null)
+            ));
+        }
+    }
+}
+
+/// The user is a closed `{uid, gid}`, each held to [`wire::MAX_WORKLOAD_USER_ID`], and the deploy
+/// names it by that definition.
+fn check_user(released: &Tree, failures: &mut Vec<String>) {
+    if let Some(common) = json_at(released, COMMON, failures) {
+        let user = common.pointer("/$defs/workload-user");
+        if user.and_then(|user| user.get("additionalProperties")) != Some(&json!(false)) {
+            failures.push(format!(
+                "{COMMON}: workload-user admits members it does not name"
+            ));
+        }
+        if user.and_then(|user| user.get("required")) != Some(&json!(["uid", "gid"])) {
+            failures.push(format!(
+                "{COMMON}: workload-user does not require uid and gid"
+            ));
+        }
+        for id in ["uid", "gid"] {
+            check_integer_range(
+                COMMON,
+                &format!("workload-user.{id}"),
+                user.and_then(|user| user.pointer(&format!("/properties/{id}"))),
+                (
+                    u64::from(wire::MAX_WORKLOAD_USER_ID),
+                    "MAX_WORKLOAD_USER_ID",
+                ),
+                failures,
+            );
+        }
+    }
+    if let Some(input) = json_at(released, DEPLOY, failures) {
+        let stated = input.pointer("/properties/user");
+        let expected = json!({"$ref": "../common.json#/$defs/workload-user"});
+        if stated != Some(&expected) {
+            failures.push(format!(
+                "{DEPLOY}: user is {}, and the deploy names {expected}",
+                stated.unwrap_or(&Value::Null)
+            ));
+        }
+    }
+}
+
+/// The deploy's stop is a closed `{signal?, grace_ms?}`: the grace held to
+/// [`wire::MAX_WORKLOAD_STOP_GRACE_MS`], the signal one of [`wire::WorkloadStopSignal::ALL`].
+/// The applied stop requires both, under the same bounds.
+fn check_stop(released: &Tree, failures: &mut Vec<String>) {
+    let grace = (
+        wire::MAX_WORKLOAD_STOP_GRACE_MS,
+        "MAX_WORKLOAD_STOP_GRACE_MS",
+    );
+    let signal_ref =
+        |prefix: &str| json!({"$ref": format!("{prefix}#/$defs/workload-stop-signal")});
+    if let Some(input) = json_at(released, DEPLOY, failures) {
+        let stop = input.pointer("/properties/stop");
+        if stop.and_then(|stop| stop.get("additionalProperties")) != Some(&json!(false)) {
+            failures.push(format!("{DEPLOY}: stop admits members it does not name"));
+        }
+        if stop.and_then(|stop| stop.get("required")).is_some() {
+            failures.push(format!(
+                "{DEPLOY}: stop requires a member, and each has a default"
+            ));
+        }
+        check_integer_range(
+            DEPLOY,
+            "stop.grace_ms",
+            stop.and_then(|stop| stop.pointer("/properties/grace_ms")),
+            grace,
+            failures,
+        );
+        let stated = stop.and_then(|stop| stop.pointer("/properties/signal"));
+        let expected = signal_ref("../common.json");
+        if stated != Some(&expected) {
+            failures.push(format!(
+                "{DEPLOY}: stop.signal is {}, and the deploy names {expected}",
+                stated.unwrap_or(&Value::Null)
+            ));
+        }
+    }
+    let Some(common) = json_at(released, COMMON, failures) else {
+        return;
+    };
+    let admitted = serde_json::to_value(wire::WorkloadStopSignal::ALL).unwrap_or(Value::Null);
+    let stated = common.pointer("/$defs/workload-stop-signal/enum");
+    if stated != Some(&admitted) {
+        failures.push(format!(
+            "{COMMON}: workload-stop-signal is {}, and the wire crate admits {admitted}",
+            stated.unwrap_or(&Value::Null)
+        ));
+    }
+    let applied = common.pointer("/$defs/workload-stop");
+    if applied.and_then(|stop| stop.get("required")) != Some(&json!(["signal", "grace_ms"])) {
+        failures.push(format!(
+            "{COMMON}: workload-stop does not require signal and grace_ms"
+        ));
+    }
+    check_integer_range(
+        COMMON,
+        "workload-stop.grace_ms",
+        applied.and_then(|stop| stop.pointer("/properties/grace_ms")),
+        grace,
+        failures,
+    );
+    if applied.and_then(|stop| stop.pointer("/properties/signal")) != Some(&signal_ref("")) {
+        failures.push(format!(
+            "{COMMON}: workload-stop.signal is not the workload-stop-signal definition"
+        ));
+    }
+}
+
+/// The applied record names the user and the stop a run was given.
+fn check_applied_user_and_stop(released: &Tree, failures: &mut Vec<String>) {
+    let Some(common) = json_at(released, COMMON, failures) else {
+        return;
+    };
+    for (member, definition) in [("user", "workload-user"), ("stop", "workload-stop")] {
+        let stated = common.pointer(&format!("/$defs/workload-applied/properties/{member}"));
+        if stated != Some(&json!({"$ref": format!("#/$defs/{definition}")})) {
+            failures.push(format!(
+                "{COMMON}: workload-applied names no {member} of the {definition} definition"
+            ));
+        }
+    }
+}
+
+/// Each refusal of the shape has its vector, answered as the daemon answers it and recorded as
+/// refused; the deploy that names a user and a stop is answered with both in its applied record;
+/// each is evidence of [`STOP_REQUIREMENT`], which the coverage declares.
+fn check_stop_vectors(released: &Tree, failures: &mut Vec<String>) {
+    let (code, status, message) = SCHEMA_INVALID;
+    for (path, address, recorded) in STOP_REFUSAL_VECTORS {
+        let Some(vector) = json_at(released, path, failures) else {
+            continue;
+        };
+        let error = vector.pointer("/expected/response/body/error");
+        let stated = |member: &str| error.and_then(|error| error.get(member));
+        for (member, expected) in [
+            ("code", json!(code)),
+            ("class", json!("refused")),
+            ("address", json!(address)),
+            ("retriable", json!(false)),
+            ("message", json!(message)),
+        ] {
+            if stated(member) != Some(&expected) {
+                failures.push(format!(
+                    "{path}: error.{member} is {}, and the daemon answers {expected}",
+                    stated(member).unwrap_or(&Value::Null)
+                ));
+            }
+        }
+        if vector.pointer("/expected/response/status") != Some(&json!(status)) {
+            failures.push(format!("{path}: answers no status {status}"));
+        }
+        if let Some(recorded) = recorded
+            && !states(&vector, "/probes/operation_state", &json!(recorded))
+        {
+            failures.push(format!(
+                "{path}: does not state /probes/operation_state \"{recorded}\""
+            ));
+        }
+        check_stop_covers(released, path, failures);
+    }
+    if let Some(vector) = json_at(released, STOP_DEPLOY_VECTOR, failures) {
+        let input = vector.pointer("/action/request/body/input");
+        let applied = vector.pointer("/expected/response/body/result/applied");
+        for member in ["user", "stop"] {
+            let asked = input.and_then(|input| input.get(member));
+            if asked.is_none() || asked != applied.and_then(|applied| applied.get(member)) {
+                failures.push(format!(
+                    "{STOP_DEPLOY_VECTOR}: the applied {member} is not the {member} the deploy names"
+                ));
+            }
+        }
+        if vector.pointer("/expected/response/status") != Some(&json!(201)) {
+            failures.push(format!("{STOP_DEPLOY_VECTOR}: answers no status 201"));
+        }
+        check_stop_covers(released, STOP_DEPLOY_VECTOR, failures);
+    }
+    let declared = json_at(released, COVERAGE, failures)
+        .and_then(|coverage| coverage.get("requirements").cloned())
+        .and_then(|requirements| requirements.as_array().cloned())
+        .is_some_and(|requirements| {
+            requirements.iter().any(|entry| {
+                entry == STOP_REQUIREMENT
+                    || entry.get("id").and_then(Value::as_str) == Some(STOP_REQUIREMENT)
+            })
+        });
+    if !declared {
+        failures.push(format!("{COVERAGE}: does not declare {STOP_REQUIREMENT}"));
+    }
+}
+
+/// The vector at `path` is evidence of [`STOP_REQUIREMENT`].
+fn check_stop_covers(released: &Tree, path: &str, failures: &mut Vec<String>) {
+    let covers = released
+        .get(path)
+        .and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok())
+        .and_then(|vector| vector.get("covers").cloned())
+        .and_then(|covers| covers.as_array().cloned())
+        .is_some_and(|covers| covers.contains(&json!(STOP_REQUIREMENT)));
+    if !covers {
+        failures.push(format!("{path}: does not cover {STOP_REQUIREMENT}"));
+    }
+}
+
+/// The client-visible changes of `0.35.0` state the ADRs, the preserved routes, both members, the
+/// six signals and the bounds.
+fn check_stop_changes(released: &Tree, failures: &mut Vec<String>) {
+    let Some(compatibility) = json_at(released, COMPATIBILITY, failures) else {
+        return;
+    };
+    let changes: Vec<&str> = compatibility
+        .get("client_visible_changes")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    let states = |named: &str| changes.iter().any(|change| change.contains(named));
+    let mut named = vec![
+        "ADR 0059".to_owned(),
+        "ADR 0056 decision 5".to_owned(),
+        format!("the {ROUTES_OF_0_34_0} routes of {POLICY_VERSION}"),
+        "user".to_owned(),
+        "stop".to_owned(),
+        "bubblewrap leader".to_owned(),
+        "cgroup.kill".to_owned(),
+        SCHEMA_INVALID.0.to_owned(),
+    ];
+    named.extend(
+        wire::WorkloadStopSignal::ALL
+            .iter()
+            .map(|signal| signal.as_str().to_owned()),
+    );
+    for named in named {
+        if !states(&named) {
+            failures.push(format!(
+                "{COMPATIBILITY}: client_visible_changes must state {named}"
+            ));
+        }
+    }
+    for (constant, value) in [
+        (
+            "MAX_WORKLOAD_USER_ID",
+            u64::from(wire::MAX_WORKLOAD_USER_ID),
+        ),
+        (
+            "MAX_WORKLOAD_STOP_GRACE_MS",
+            wire::MAX_WORKLOAD_STOP_GRACE_MS,
+        ),
+        ("WORKLOAD_STOP_GRACE_MS", wire::WORKLOAD_STOP_GRACE_MS),
+    ] {
+        if !states(&format!("{constant} ({value}")) {
+            failures.push(format!(
+                "{COMPATIBILITY}: client_visible_changes must state {constant} ({value})"
+            ));
         }
     }
 }
@@ -1092,6 +1459,143 @@ mod tests {
     fn the_first_slice_needs_neither_route() {
         let failures = failures_of(&released(VERSION));
         assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Bundle 0.35.0: the user a run is mapped to and the signal and grace that stop it.
+    // -----------------------------------------------------------------------------------------
+
+    const STOP: &str = super::STOP_VERSION;
+
+    fn stop_failures(tree: &super::Tree) -> Vec<String> {
+        let mut failures = Vec::new();
+        super::check(STOP, tree, &mut failures);
+        super::check_stop_introduction(tree, &mut failures);
+        failures
+    }
+
+    fn stop_edited(path: &str, edit: impl FnOnce(&mut serde_json::Value)) -> super::Tree {
+        let mut tree = released(STOP);
+        let bytes = tree.get(path).expect("the document is in the bundle");
+        let mut document: serde_json::Value = serde_json::from_slice(bytes).expect("parses");
+        edit(&mut document);
+        tree.insert(
+            path.to_owned(),
+            serde_json::to_vec(&document).expect("serializes"),
+        );
+        tree
+    }
+
+    #[test]
+    fn the_stop_bundle_is_0_35_0_and_binds_every_later_one() {
+        assert_eq!(STOP, "0.35.0");
+        assert!(super::binds_stop("0.35.0"));
+        assert!(!super::binds_stop("0.34.0"));
+        assert!(!super::binds_stop("0.36.0"));
+        assert!(super::stop_applies_to("0.35.0"));
+        assert!(super::stop_applies_to("0.36.0"));
+        assert!(!super::stop_applies_to("0.34.0"));
+    }
+
+    #[test]
+    fn the_stop_bundle_publishes_the_user_and_the_stop() {
+        let failures = stop_failures(&released(STOP));
+        assert!(failures.is_empty(), "{failures:#?}");
+        let mut failures = Vec::new();
+        super::super::check_additions(STOP, &released(STOP), &mut failures);
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    /// Story `workload-spec-names-its-user-and-stop` § 4 item 2.
+    #[test]
+    fn a_stop_grace_bound_other_than_the_wire_constant_is_reported() {
+        let tree = stop_edited(super::DEPLOY, |input| {
+            input["properties"]["stop"]["properties"]["grace_ms"]["maximum"] = json!(300_001);
+        });
+        assert_reported(
+            &stop_failures(&tree),
+            "stop.grace_ms.maximum is 300001, and MAX_WORKLOAD_STOP_GRACE_MS is 300000",
+        );
+    }
+
+    /// Story `workload-spec-names-its-user-and-stop` § 4 item 3.
+    #[test]
+    fn a_stop_signal_enum_off_its_six_is_reported() {
+        for signals in [
+            json!([
+                "SIGTERM", "SIGINT", "SIGQUIT", "SIGHUP", "SIGUSR1", "SIGUSR2", "SIGKILL"
+            ]),
+            json!(["SIGTERM", "SIGINT", "SIGQUIT", "SIGHUP", "SIGUSR1"]),
+        ] {
+            let tree = stop_edited(super::COMMON, |common| {
+                common["$defs"]["workload-stop-signal"]["enum"] = signals.clone();
+            });
+            assert_reported(
+                &stop_failures(&tree),
+                &format!("workload-stop-signal is {signals}"),
+            );
+        }
+    }
+
+    #[test]
+    fn a_user_id_bound_other_than_the_wire_constant_is_reported() {
+        let tree = stop_edited(super::COMMON, |common| {
+            common["$defs"]["workload-user"]["properties"]["gid"]["maximum"] =
+                json!(4_294_967_295_u64);
+        });
+        assert_reported(
+            &stop_failures(&tree),
+            "workload-user.gid.maximum is 4294967295, and MAX_WORKLOAD_USER_ID is 4294967294",
+        );
+    }
+
+    #[test]
+    fn an_applied_record_without_the_user_or_the_stop_is_reported() {
+        let tree = stop_edited(super::COMMON, |common| {
+            let applied = common["$defs"]["workload-applied"]["properties"]
+                .as_object_mut()
+                .expect("the applied members");
+            applied.remove("user");
+            applied.remove("stop");
+        });
+        let failures = stop_failures(&tree);
+        assert_reported(&failures, "workload-applied names no user");
+        assert_reported(&failures, "workload-applied names no stop");
+    }
+
+    #[test]
+    fn a_stop_bundle_after_another_predecessor_is_reported() {
+        let tree = stop_edited(super::BUNDLE, |bundle| {
+            bundle["compatibility"]["predecessor"] = json!("0.33.0");
+            bundle["compatibility"]["adds_routes"] = json!(1);
+        });
+        let failures = stop_failures(&tree);
+        assert_reported(
+            &failures,
+            "compatibility.predecessor is \"0.33.0\", and 0.35.0 states \"0.34.0\"",
+        );
+        assert_reported(
+            &failures,
+            "compatibility.adds_routes is 1, and 0.35.0 states 0",
+        );
+    }
+
+    #[test]
+    fn a_stop_bundle_without_its_vectors_is_reported() {
+        for (path, _, _) in super::STOP_REFUSAL_VECTORS {
+            let mut tree = released(STOP);
+            assert!(tree.remove(path).is_some(), "{path} is in the bundle");
+            assert_reported(
+                &stop_failures(&tree),
+                &format!("{path}: absent from the bundle"),
+            );
+        }
+        let mut tree = released(STOP);
+        assert!(tree.remove(super::STOP_DEPLOY_VECTOR).is_some());
+        assert_reported(
+            &stop_failures(&tree),
+            &format!("{}: absent from the bundle", super::STOP_DEPLOY_VECTOR),
+        );
     }
 
     #[test]

@@ -882,7 +882,7 @@ async fn production_tls_refuses_unverified_routes_and_rotates_atomically() {
     assert!(
         response
             .to_ascii_lowercase()
-            .contains("x-b10x-contract: substrate-wire/0.34.0"),
+            .contains("x-b10x-contract: substrate-wire/0.35.0"),
         "{response}"
     );
 

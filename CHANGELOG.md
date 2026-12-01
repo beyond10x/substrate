@@ -9,8 +9,23 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
-- Contract bundle `substrate-wire/0.34.0` (ADR 0056, restart by policy and the lease), which the
-  daemon and the Rust SDK advertise. It adds two routes and keeps the 58 routes of `0.33.0`:
+- Contract bundle `substrate-wire/0.35.0` (ADR 0059 decisions 5 and 6), which the daemon and the
+  Rust SDK advertise. It adds no route and keeps the 60 routes of `0.34.0`. A deploy may name
+  `user: {uid, gid}`, each 0 to `MAX_WORKLOAD_USER_ID` (4294967294): every run of the workload
+  then sees that one uid and gid, mapped to the daemon's own in one line of length 1. A deploy may
+  name `stop: {signal, grace_ms}`, each optional: the signal is one of `SIGTERM` (the default),
+  `SIGINT`, `SIGQUIT`, `SIGHUP`, `SIGUSR1` and `SIGUSR2`, the grace 0 to
+  `MAX_WORKLOAD_STOP_GRACE_MS` (300000) ms, `WORKLOAD_STOP_GRACE_MS` (10000) by default. Every stop
+  of the workload (the stop route, the restart route, a lease expiry, the stop of a policy
+  restart's run that a stop overtook) delivers the signal to every member of the run's cgroup but
+  the bubblewrap leader, waits the grace, then kills the cgroup with `cgroup.kill`. The applied
+  record states the user and the stop, the defaults included. A user id, a grace or a signal out
+  of its range is `request.schema-invalid` (422), each with a vector. A deploy without `user` and
+  `stop` hashes as on `0.34.0`. `cargo xtask check-bundle 0.35.0` holds the bounds, the six
+  signals and the vectors to the wire crate (`xtask/src/bundle/workloads.rs`).
+- The Rust SDK: `WorkloadBuilder::user`, `::stop_signal` and `::stop_grace`.
+- Contract bundle `substrate-wire/0.34.0` (ADR 0056, restart by policy and the lease). It adds two
+  routes and keeps the 58 routes of `0.33.0`:
   `workloads.restart` (`POST /v1/workloads/{workload_id}/restart`) stops the workload's run and
   starts a new one under one operation, and a stop that fails starts nothing;
   `workloads.lease.renew` (`POST /v1/workloads/{workload_id}/lease/renew`, `{ttl_ms}`) moves the

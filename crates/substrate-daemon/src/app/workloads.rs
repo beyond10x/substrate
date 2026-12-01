@@ -864,7 +864,10 @@ pub(super) async fn workload_stop(
         Some(WorkloadState::Exited | WorkloadState::Failed | WorkloadState::Backoff)
     ) {
         // No run exists (a back-off waits for none); the driver's stop settles what it observes of the workload.
-        let _ = app.driver.workload_stop(&id).await;
+        let _ = app
+            .driver
+            .workload_stop(&id, admitted.row.spec.stop_or_default())
+            .await;
         workload.observed = Some(observed(WorkloadState::Stopped, app.authority.now()));
         return finish(
             &app,
@@ -893,7 +896,11 @@ pub(super) async fn workload_stop(
     {
         return store_failure(&admitted.request_id, Some(&op), &error);
     }
-    match app.driver.workload_stop(&id).await {
+    match app
+        .driver
+        .workload_stop(&id, admitted.row.spec.stop_or_default())
+        .await
+    {
         Ok(end) => {
             let at = app.authority.now();
             workload.observed = Some(observed(WorkloadState::Stopped, at));
@@ -1071,7 +1078,11 @@ pub(super) async fn workload_restart(
         Err(error) => return store_failure(&admitted.request_id, Some(&op), &error),
     };
     let mut workload = previous.workload.clone();
-    let end = match app.driver.workload_stop(&id).await {
+    let end = match app
+        .driver
+        .workload_stop(&id, previous.spec.stop_or_default())
+        .await
+    {
         Ok(end) => end,
         Err(error) => {
             return finish_driver_error(
@@ -1744,7 +1755,9 @@ impl App {
         {
             return;
         }
-        match run_maintenance_driver(self.driver.workload_stop(&id)).await {
+        match run_maintenance_driver(self.driver.workload_stop(&id, row.spec.stop_or_default()))
+            .await
+        {
             Ok(end) => {
                 let ended = self.authority.now();
                 let end = end.unwrap_or_default();

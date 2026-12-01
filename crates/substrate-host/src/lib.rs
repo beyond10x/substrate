@@ -1222,11 +1222,13 @@ pub trait Driver: Send + Sync {
     /// at once; [`Driver::workload_observe`] tells what happened.
     fn workload_relaunch(&self, _run: workload::WorkloadRun) {}
 
-    /// Stops the workload's run, if one runs: `SIGTERM`, `WORKLOAD_STOP_GRACE_MS`,
-    /// `cgroup.kill`, emptiness observed, the cgroup removed. Answers how the run ended.
+    /// Stops the workload's run, if one runs, by the spec's `stop`: its signal to every member of
+    /// the run's cgroup but the bubblewrap leader, its grace, `cgroup.kill`, emptiness observed,
+    /// the cgroup removed. Answers how the run ended.
     async fn workload_stop(
         &self,
         _id: &str,
+        _stop: substrate_wire::WorkloadStop,
     ) -> Result<Option<workload::WorkloadRunEnd>, DriverError> {
         Err(workload_unserved())
     }
@@ -2535,9 +2537,10 @@ impl Driver for HostDriver {
     async fn workload_stop(
         &self,
         id: &str,
+        stop: substrate_wire::WorkloadStop,
     ) -> Result<Option<workload::WorkloadRunEnd>, DriverError> {
         match &self.workloads {
-            Some(workloads) => workloads.stop(id).await,
+            Some(workloads) => workloads.stop(id, stop).await,
             None => Err(workload_unserved()),
         }
     }
