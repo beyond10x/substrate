@@ -12,7 +12,7 @@ use serde_json::Value;
 /// The contract pair this runner pins, independently of the wire crate's advertised constant.
 pub const PINNED_CONTRACT: &str = "substrate-wire/0.35.0";
 /// The bundle digest of [`PINNED_CONTRACT`].
-pub const PINNED_SHA256: &str = "904fa415fb82ad5b65a4df861a43cb910c871688297e12b6914977fd2c207390";
+pub const PINNED_SHA256: &str = "9ff5258903240d37a4e6496ac15daa96e63e65ee49d2b0f07cbc5ab5407a04d0";
 
 const OPERATIONS: &str = include_str!("../../../contracts/substrate-wire/0.35.0/operations.json");
 const HOSTED_ADMISSION: &str =

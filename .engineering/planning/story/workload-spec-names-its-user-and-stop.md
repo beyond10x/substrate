@@ -19,7 +19,7 @@ scope:
   path: scripts/delegated-lane.sh
 - confidence: cited
   path: scripts/gate.sh
-revision: 9
+revision: 10
 transitions:
 - {from: "draft", to: "proposed", at: "2026-12-01T03:33:28Z", actor: "human:operator", revision: 7}
 - {from: "proposed", to: "active", at: "2026-12-01T03:33:28Z", actor: "human:operator", revision: 8, decided_on: {"recorded":{"approval":1}}}
@@ -71,7 +71,7 @@ fills them from an image config.
 
 ## Outcome
 
-A workload spec may name `user: {uid, gid}`, each an integer from 0 to 4,294,967,294. The run is
+A workload spec may name `user: {uid, gid}`, each an integer from 0 to 2,147,483,647 (bubblewrap 0.13.0 refuses a larger `--uid` or `--gid`; ADR 0059 decision 5, corrected 2026-12-01). The run is
 then started with bubblewrap `--uid` and `--gid`: it sees that one uid and gid, each mapped to the
 daemon's, in one line of length 1. Without `user` the run keeps the daemon's own id, as today.
 
@@ -188,7 +188,7 @@ signals the leader.
 
 1. Wire unit `a_deploy_takes_grace_300000_and_refuses_300001`: the `0.35.0` deploy schema accepts
    `stop.grace_ms` 300,000 and refuses 300,001 as `request.schema-invalid`.
-2. Wire unit `a_deploy_takes_uid_4294967294_and_refuses_4294967295`: the same for `user.uid` (and
+2. Wire unit `a_deploy_takes_uid_2147483647_and_refuses_2147483648`: the same for `user.uid` (and
    `user.gid`).
 3. Wire unit `a_deploy_takes_sigusr2_and_refuses_sigkill`: the same for `stop.signal`.
 4. Portable lane: the three refusals of items 1 to 3 answer 422 `request.schema-invalid`, each

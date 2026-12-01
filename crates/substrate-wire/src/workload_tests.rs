@@ -409,14 +409,14 @@ fn a_deploy_takes_grace_300000_and_refuses_300001() {
     }
 }
 
-/// `user.uid` and `user.gid` are each taken from 0 to 4,294,967,294 and refused at
-/// 4,294,967,295, which no run is mapped to.
+/// `user.uid` and `user.gid` are each taken from 0 to 2,147,483,647 and refused from
+/// 2,147,483,648, which bubblewrap refuses as `--uid` or `--gid`, up to the largest `u32`.
 #[test]
-fn a_deploy_takes_uid_4294967294_and_refuses_4294967295() {
-    assert_eq!(MAX_WORKLOAD_USER_ID, 4_294_967_294);
+fn a_deploy_takes_uid_2147483647_and_refuses_2147483648() {
+    assert_eq!(MAX_WORKLOAD_USER_ID, 2_147_483_647);
     for id in ["uid", "gid"] {
         let member = deploy_member_0_35_0(&format!("/properties/user/properties/{id}"));
-        for value in [0_u64, 4_294_967_294, 4_294_967_295] {
+        for value in [0_u64, 2_147_483_647, 2_147_483_648, 4_294_967_295] {
             let mut user = json!({ "uid": 4321, "gid": 4321 });
             user[id] = json!(value);
             let taken = deploy_is_taken(
@@ -425,7 +425,7 @@ fn a_deploy_takes_uid_4294967294_and_refuses_4294967295() {
                 integer_schema_takes(&member, value),
                 if id == "uid" { "user.uid" } else { "user.gid" },
             );
-            assert_eq!(taken, value <= 4_294_967_294, "{id} {value}");
+            assert_eq!(taken, value <= 2_147_483_647, "{id} {value}");
         }
     }
 }
@@ -500,3 +500,5 @@ fn a_workload_transition_carries_no_environment() {
         ["last_exit", "refusal", "restarts", "state", "workload"]
     );
 }
+
+mod adversary_user_stop;

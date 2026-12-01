@@ -151,6 +151,11 @@ const PORT_ITEMS: &[(&str, &str)] = &[
         "returned by Driver::workload_observe (crates/substrate-host/src/lib.rs:1240)",
     ),
     (
+        "ImageUnpacked",
+        "returned by Driver::image_upload_complete (crates/substrate-host/src/lib.rs:469, \
+         :1088), so a driver that wraps another and passes the upload through names it",
+    ),
+    (
         "ProcessSupervisor",
         "the host-process port trait itself (crates/substrate-host/src/host_process/mod.rs:1210)",
     ),

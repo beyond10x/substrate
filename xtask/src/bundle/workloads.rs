@@ -1541,11 +1541,11 @@ mod tests {
     fn a_user_id_bound_other_than_the_wire_constant_is_reported() {
         let tree = stop_edited(super::COMMON, |common| {
             common["$defs"]["workload-user"]["properties"]["gid"]["maximum"] =
-                json!(4_294_967_295_u64);
+                json!(2_147_483_648_u64);
         });
         assert_reported(
             &stop_failures(&tree),
-            "workload-user.gid.maximum is 4294967295, and MAX_WORKLOAD_USER_ID is 4294967294",
+            "workload-user.gid.maximum is 2147483648, and MAX_WORKLOAD_USER_ID is 2147483647",
         );
     }
 

@@ -66,8 +66,19 @@ pub struct WorkloadLimits {
     pub cpu_millicores: u64,
 }
 
-/// The highest uid or gid a workload may name: `4294967295`, `(uid_t) -1`, is no id.
-pub const MAX_WORKLOAD_USER_ID: u32 = u32::MAX - 1;
+/// The highest uid or gid a workload may name: `i32::MAX`. Bubblewrap reads `--uid` and `--gid`
+/// as a signed int and refuses a larger id, so no run of one could start.
+pub const MAX_WORKLOAD_USER_ID: u32 = 2_147_483_647;
+
+/// A member that may be absent but is never `null`: the closed schema states each such member as
+/// its own type, and `null` is none of them. Absent, the member takes its `default`.
+fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
 
 /// The one uid and one gid a run sees (ADR 0059 decision 5, bundle `0.35.0`), each mapped to the
 /// daemon's own in one line of length 1.
@@ -138,11 +149,19 @@ impl WorkloadStopSignal {
 #[serde(deny_unknown_fields)]
 pub struct WorkloadStopSpec {
     /// The signal of every stop; `SIGTERM` when absent.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub signal: Option<WorkloadStopSignal>,
     /// How long a stop waits for the run's cgroup to empty before `cgroup.kill`, at most
     /// [`MAX_WORKLOAD_STOP_GRACE_MS`]; [`WORKLOAD_STOP_GRACE_MS`] when absent.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub grace_ms: Option<u64>,
 }
 
@@ -194,11 +213,19 @@ pub struct WorkloadDeployInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lease_ttl: Option<u64>,
     /// The one uid and gid every run is mapped to (bundle `0.35.0`); absent, the daemon's own.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub user: Option<WorkloadUser>,
     /// The signal and the grace of every stop (bundle `0.35.0`); absent, `SIGTERM` and
     /// [`WORKLOAD_STOP_GRACE_MS`]. Without `user` and `stop` the request hashes as on `0.34.0`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub stop: Option<WorkloadStopSpec>,
 }
 

@@ -903,15 +903,15 @@
     },
     "workload-user": {
       "additionalProperties": false,
-      "description": "The one uid and one gid a run sees (ADR 0059 decision 5), each mapped to the daemon's in one line of length 1. A spec that names none runs with the daemon's own ids, which the applied record states. 4294967295 is no id.",
+      "description": "The one uid and one gid a run sees (ADR 0059 decision 5), each mapped to the daemon's in one line of length 1. A spec that names none runs with the daemon's own ids, which the applied record states. An id above 2147483647 is refused: bubblewrap takes no larger --uid or --gid.",
       "properties": {
         "gid": {
-          "maximum": 4294967294,
+          "maximum": 2147483647,
           "minimum": 0,
           "type": "integer"
         },
         "uid": {
-          "maximum": 4294967294,
+          "maximum": 2147483647,
           "minimum": 0,
           "type": "integer"
         }

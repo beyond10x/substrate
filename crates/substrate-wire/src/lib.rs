@@ -17,7 +17,7 @@ pub const API_VERSION: &str = "v1";
 /// Moving either member is an explicit coordinated promotion (Atlas ADR 0019).
 pub const ADVERTISED_CONTRACT_BUNDLE: &str = "substrate-wire/0.35.0";
 pub const ADVERTISED_CONTRACT_BUNDLE_SHA256: &str =
-    "904fa415fb82ad5b65a4df861a43cb910c871688297e12b6914977fd2c207390";
+    "9ff5258903240d37a4e6496ac15daa96e63e65ee49d2b0f07cbc5ab5407a04d0";
 pub const MAX_FILE_BYTES: u64 = 1_048_576;
 /// Most characters of `old_text` and `new_text` in a v2 file edit and of `text` in a line-patch
 /// edit: the `maxLength` their input schemas publish, which JSON Schema counts in characters, not

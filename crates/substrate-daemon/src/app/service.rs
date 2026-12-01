@@ -284,6 +284,11 @@ pub struct App {
     pub(super) workload_locks: super::workloads::WorkloadLocks,
     /// The reconcile pass of ADR 0056 decision 8, run once before any workload route answers.
     pub(super) workload_reconcile: tokio::sync::OnceCell<()>,
+    /// The driver stops of lease expiries in flight, each its own task (bundle `0.35.0`).
+    pub(super) workload_expiries: super::workloads::WorkloadExpiries,
+    /// The deadline of a maintenance driver call, [`MAINTENANCE_DRIVER_TIMEOUT`]; a lease
+    /// expiry's stop has the spec's grace on top of it. A case sets a shorter one.
+    pub(super) maintenance_driver_timeout: std::time::Duration,
     maintenance_nudge: Notify,
     /// Claimed sessions whose containment kill is unproven, retried by `contain_pending`.
     pub(super) containments: PendingContainments,
@@ -443,6 +448,8 @@ impl App {
             image_store_bytes: super::images::DEFAULT_IMAGE_STORE_BYTES,
             workload_locks: super::workloads::WorkloadLocks::default(),
             workload_reconcile: tokio::sync::OnceCell::new(),
+            workload_expiries: super::workloads::WorkloadExpiries::default(),
+            maintenance_driver_timeout: MAINTENANCE_DRIVER_TIMEOUT,
             maintenance_nudge: Notify::new(),
             containments: PendingContainments::default(),
             blocking_store_slots: Arc::new(Semaphore::new(16)),

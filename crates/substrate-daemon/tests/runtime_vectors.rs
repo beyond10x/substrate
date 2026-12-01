@@ -58,7 +58,7 @@ const DAEMON_OVERRIDE_VARIABLE: &str = "SUBSTRATE_VECTORS_DAEMON";
 /// Pinned independently of the daemon implementation: the clean-room client verifies what ships.
 const ADVERTISED_CONTRACT: &str = "substrate-wire/0.35.0";
 const ADVERTISED_CONTRACT_SHA256: &str =
-    "904fa415fb82ad5b65a4df861a43cb910c871688297e12b6914977fd2c207390";
+    "9ff5258903240d37a4e6496ac15daa96e63e65ee49d2b0f07cbc5ab5407a04d0";
 
 fn daemon_binary() -> PathBuf {
     std::env::var_os(DAEMON_OVERRIDE_VARIABLE).map_or_else(|| PathBuf::from(DAEMON), PathBuf::from)
@@ -11105,7 +11105,7 @@ async fn check_workloads_unserved(daemon: &Daemon, machine: &Value) -> usize {
         (
             "UID",
             "user",
-            json!({ "uid": 4_294_967_295_u64, "gid": 4321 }),
+            json!({ "uid": 2_147_483_648_u64, "gid": 4321 }),
             "workload-deploy-user-id-over-its-bound-is-schema-invalid.json",
         ),
         (
@@ -13353,3 +13353,6 @@ async fn an_adopted_directory_removed_after_adopt_is_a_named_refusal_at_exec() {
     );
     daemon.close().await;
 }
+
+#[path = "runtime_vectors_adversary/user_and_stop.rs"]
+mod adversary_user_and_stop;

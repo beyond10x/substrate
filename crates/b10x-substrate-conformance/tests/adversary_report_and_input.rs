@@ -24,7 +24,7 @@ const RUNNER: &str = env!("CARGO_BIN_EXE_b10x-substrate-conformance");
 const SCHEMA: &str = include_str!("../schema/remote-conformance-report.v1.schema.json");
 const SERVER_NAME: &str = "substrate.test";
 const PINNED_CONTRACT: &str = "substrate-wire/0.35.0";
-const PINNED_SHA256: &str = "904fa415fb82ad5b65a4df861a43cb910c871688297e12b6914977fd2c207390";
+const PINNED_SHA256: &str = "9ff5258903240d37a4e6496ac15daa96e63e65ee49d2b0f07cbc5ab5407a04d0";
 const PRINTF: &str = "/usr/bin/printf";
 const BOUND: Duration = Duration::from_secs(90);
 

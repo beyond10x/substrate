@@ -1297,6 +1297,7 @@ async fn a_renewal_moves_the_expiry_and_an_expired_lease_is_not_renewed() {
     );
     *clock.ahead.lock() = chrono::Duration::milliseconds(3_100);
     app.supervise_workloads().await;
+    app.workload_expiries.settled().await;
     let read = get(&app, SUBJECT, &id).await;
     assert_eq!(
         read.1["result"]["observed"]["state"], "stopped",
@@ -1329,6 +1330,7 @@ async fn a_lease_expiry_is_an_operation_of_the_daemon() {
     }));
     *clock.ahead.lock() = chrono::Duration::milliseconds(1_001);
     app.supervise_workloads().await;
+    app.workload_expiries.settled().await;
     assert_eq!(
         *seen.lock(),
         Some(rows_before + 1),
@@ -1383,6 +1385,7 @@ async fn a_lease_expiry_stops_by_the_spec() {
     assert!(memory.stops().is_empty(), "{:?}", memory.stops());
     *clock.ahead.lock() = chrono::Duration::milliseconds(1_001);
     app.supervise_workloads().await;
+    app.workload_expiries.settled().await;
     let read = get(&app, SUBJECT, &id).await;
     assert_eq!(
         read.1["result"]["last_exit"]["cause"], "lease-expired",
@@ -1402,3 +1405,4 @@ async fn a_lease_expiry_stops_by_the_spec() {
 }
 
 mod adversary;
+mod adversary_user_stop;

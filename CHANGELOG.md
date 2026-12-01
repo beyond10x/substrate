@@ -11,7 +11,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - Contract bundle `substrate-wire/0.35.0` (ADR 0059 decisions 5 and 6), which the daemon and the
   Rust SDK advertise. It adds no route and keeps the 60 routes of `0.34.0`. A deploy may name
-  `user: {uid, gid}`, each 0 to `MAX_WORKLOAD_USER_ID` (4294967294): every run of the workload
+  `user: {uid, gid}`, each 0 to `MAX_WORKLOAD_USER_ID` (2147483647): every run of the workload
   then sees that one uid and gid, mapped to the daemon's own in one line of length 1. A deploy may
   name `stop: {signal, grace_ms}`, each optional: the signal is one of `SIGTERM` (the default),
   `SIGINT`, `SIGQUIT`, `SIGHUP`, `SIGUSR1` and `SIGUSR2`, the grace 0 to

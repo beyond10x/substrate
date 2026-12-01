@@ -10,8 +10,11 @@
 //! runs, their cgroups and the ring of each workload, reached through the `Driver` port only
 //! (invariant 4).
 //!
-//! The daemon's application code spawns no task. A relaunch after a daemon restart, the end of a
-//! run and a restart by policy are recorded by the maintenance round
+//! The daemon's application code spawns no task. The driver's stop of a lease expiry, which may
+//! wait a grace of up to `MAX_WORKLOAD_STOP_GRACE_MS`, is queued off the serial round for the
+//! runtime's expiry step, which runs it as its own task with the workload marked in flight, at
+//! most its grace plus the maintenance deadline ([`WorkloadExpiries`], [`WorkloadLocks`]). A relaunch after a daemon restart,
+//! the end of a run and a restart by policy are recorded by the maintenance round
 //! ([`App::supervise_workloads`]), which asks the driver what it observed of each workload and
 //! writes each transition with its event. The first round, and the first workload route, run the
 //! reconcile pass of decision 8 once.
@@ -22,7 +25,9 @@
 //! [`WORKLOAD_SUPERVISOR_ACTOR`] before the driver's stop, and completes it with the record and
 //! `workload.lease-expired`.
 
+use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
+use std::future::Future;
 use std::hash::{Hash as _, Hasher as _};
 use std::sync::Arc;
 
@@ -42,13 +47,13 @@ use substrate_wire::{
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
 use super::operations::{
-    BoundMutation, begin, check_egress_aperture, decode_mutation, finish_driver_error,
-    image_failure, refuse_before_dispatch_response,
+    BoundMutation, begin, check_egress_aperture, decode_mutation, driver_error_detail,
+    finish_driver_error, image_failure, refuse_before_dispatch_response,
 };
 use super::responses::{
     completed, failure, query_is_empty, request_id, schema_invalid, store_failure, success,
 };
-use super::service::run_maintenance_driver;
+use super::service::{bounded_blocking, run_maintenance_driver};
 use super::{App, Identity};
 
 /// The lock stripes workload mutations of one id share.
@@ -60,23 +65,54 @@ pub(crate) const WORKLOAD_SUPERVISOR_ACTOR: &str = "workload-supervisor";
 /// The locks of the workload routes: one stripe per workload id, held by a mutation and by the
 /// round that records an observation, and one admission lock a deploy takes, so two deploys
 /// cannot both pass the bounds or both take one name.
+///
+/// A stripe is shared by many workloads, so a lease expiry's stop, which may wait a grace of up
+/// to `MAX_WORKLOAD_STOP_GRACE_MS`, holds none while the driver acts. It marks its one workload
+/// in flight instead: a round skips a workload in flight, and [`WorkloadLocks::lock`] waits for
+/// the mark of its own workload only, up to the stop's deadline.
 pub(crate) struct WorkloadLocks {
     stripes: Vec<Arc<Mutex<()>>>,
     admission: Mutex<()>,
+    in_flight: Arc<parking_lot::Mutex<HashMap<String, InFlight>>>,
+}
+
+/// A lease expiry's stop in flight: a lock held until it has recorded its end, and its deadline.
+#[derive(Clone)]
+struct InFlight {
+    ended: Arc<Mutex<()>>,
+    until: tokio::time::Instant,
+}
+
+/// The mark of one workload's expiry stop in flight; dropped, also with an aborted task, it
+/// removes the mark and then wakes every route waiting on it.
+pub(crate) struct InFlightMark {
+    registry: Arc<parking_lot::Mutex<HashMap<String, InFlight>>>,
+    id: String,
+    _ended: OwnedMutexGuard<()>,
+}
+
+impl Drop for InFlightMark {
+    fn drop(&mut self) {
+        self.registry.lock().remove(&self.id);
+    }
 }
 
 impl Default for WorkloadLocks {
     fn default() -> Self {
-        Self {
-            stripes: (0..WORKLOAD_LOCK_STRIPES)
-                .map(|_| Arc::new(Mutex::new(())))
-                .collect(),
-            admission: Mutex::new(()),
-        }
+        Self::with_stripes(WORKLOAD_LOCK_STRIPES)
     }
 }
 
 impl WorkloadLocks {
+    /// The locks with `stripes` stripes; a case sets one, so every workload shares it.
+    pub(crate) fn with_stripes(stripes: usize) -> Self {
+        Self {
+            stripes: (0..stripes).map(|_| Arc::new(Mutex::new(()))).collect(),
+            admission: Mutex::new(()),
+            in_flight: Arc::default(),
+        }
+    }
+
     fn stripe(&self, id: &str) -> Arc<Mutex<()>> {
         let mut hasher = DefaultHasher::new();
         id.hash(&mut hasher);
@@ -84,13 +120,181 @@ impl WorkloadLocks {
         Arc::clone(&self.stripes[index])
     }
 
-    async fn lock(&self, id: &str) -> OwnedMutexGuard<()> {
-        self.stripe(id).lock_owned().await
+    fn in_flight(&self, id: &str) -> Option<InFlight> {
+        self.in_flight.lock().get(id).cloned()
     }
 
-    fn try_lock(&self, id: &str) -> Option<OwnedMutexGuard<()>> {
-        self.stripe(id).try_lock_owned().ok()
+    /// Marks `id`'s expiry stop in flight until the mark is dropped, at most until `deadline`
+    /// from now for a route that waits on it. Taken under the workload's stripe.
+    fn mark_in_flight(&self, id: &str, deadline: std::time::Duration) -> InFlightMark {
+        let ended = Arc::new(Mutex::new(()));
+        let held = Arc::clone(&ended)
+            .try_lock_owned()
+            .expect("a new lock is free");
+        let until = tokio::time::Instant::now() + deadline;
+        self.in_flight
+            .lock()
+            .insert(id.to_owned(), InFlight { ended, until });
+        InFlightMark {
+            registry: Arc::clone(&self.in_flight),
+            id: id.to_owned(),
+            _ended: held,
+        }
     }
+
+    /// The stripe of `id`, once no expiry stop of `id` is in flight or the deadline of the one
+    /// in flight has passed. A route waits here for its own workload's expiry, never holding the
+    /// stripe meanwhile, so the other workloads of the stripe wait on nothing.
+    async fn lock(&self, id: &str) -> OwnedMutexGuard<()> {
+        loop {
+            if let Some(flight) = self.in_flight(id) {
+                let _ = tokio::time::timeout_at(flight.until, flight.ended.lock_owned()).await;
+            }
+            let guard = self.stripe(id).lock_owned().await;
+            match self.in_flight(id) {
+                Some(flight) if tokio::time::Instant::now() < flight.until => drop(guard),
+                _ => return guard,
+            }
+        }
+    }
+
+    /// The stripe of `id` if it is free and no expiry stop of `id` is in flight: what a round
+    /// takes, so it never settles or kills a workload whose expiry stop has not ended.
+    fn try_lock(&self, id: &str) -> Option<OwnedMutexGuard<()>> {
+        let guard = self.stripe(id).try_lock_owned().ok()?;
+        self.in_flight(id).is_none().then_some(guard)
+    }
+}
+
+/// One lease expiry's driver stop, queued for the runtime to run as its own task.
+pub(crate) type ExpiryStopTask = std::pin::Pin<Box<dyn Future<Output = ()> + Send>>;
+
+/// The driver stops of lease expiries the round queued (bundle `0.35.0`). The round runs none of
+/// them: the runtime's expiry step takes each and runs it as a task it owns and aborts at
+/// shutdown ([`App::next_workload_expiries`]). A stop marks its workload in flight from the round
+/// that reserved the expiry until it has recorded the end, so no later round settles or kills
+/// that workload while its stop waits the spec's grace, and a route on it waits for that end.
+#[derive(Default)]
+pub(crate) struct WorkloadExpiries {
+    queued: parking_lot::Mutex<Vec<ExpiryStopTask>>,
+    nudge: tokio::sync::Notify,
+}
+
+impl WorkloadExpiries {
+    fn queue(&self, stop: impl Future<Output = ()> + Send + 'static) {
+        self.queued.lock().push(Box::pin(stop));
+        self.nudge.notify_one();
+    }
+
+    /// Runs every queued stop to its end, as the runtime's expiry step would.
+    #[cfg(test)]
+    pub(crate) async fn settled(&self) {
+        let queued = std::mem::take(&mut *self.queued.lock());
+        futures_util::future::join_all(queued).await;
+    }
+}
+
+impl App {
+    /// The lease expiry stops queued since the last call, waiting until there is one. The
+    /// runtime's expiry step runs each as its own task. Cancel-safe: the stops are taken only in
+    /// the poll that answers them.
+    pub(crate) async fn next_workload_expiries(&self) -> Vec<ExpiryStopTask> {
+        loop {
+            let queued = std::mem::take(&mut *self.workload_expiries.queued.lock());
+            if !queued.is_empty() {
+                return queued;
+            }
+            self.workload_expiries.nudge.notified().await;
+        }
+    }
+}
+
+/// One lease expiry's driver stop, run off the round: the spec's stop under a deadline of its
+/// grace plus the maintenance deadline, holding no stripe while the driver acts, then the end
+/// recorded on the expiry's operation under the workload's stripe.
+struct ExpiryStop {
+    driver: Arc<dyn substrate_host::Driver>,
+    store: Arc<substrate_store::Store>,
+    slots: Arc<tokio::sync::Semaphore>,
+    authority: Arc<dyn super::Authority>,
+    stripe: Arc<Mutex<()>>,
+    scope: Scope,
+    op: String,
+    workload: Workload,
+    stop: substrate_wire::WorkloadStop,
+    deadline: std::time::Duration,
+}
+
+impl ExpiryStop {
+    async fn run(self, _mark: InFlightMark) {
+        let id = self.workload.id.clone();
+        let ended = tokio::time::timeout(self.deadline, self.driver.workload_stop(&id, self.stop))
+            .await
+            .unwrap_or_else(|_| Err(expiry_deadline_passed()));
+        let (scope, op) = (&self.scope, self.op.as_str());
+        let _guard = Arc::clone(&self.stripe).lock_owned().await;
+        // A route waits for the mark only up to the deadline: one that went on after it may have
+        // moved the record, which the end then leaves as it is.
+        let current = bounded_blocking(&self.slots, || self.store.workload(scope, &id)).await;
+        let still_the_expirys = matches!(
+            &current,
+            Ok(Some(row)) if row.cause == op
+                && row.workload.desired == WorkloadDesired::Stopped
+                && state_of(&row.workload) == Some(WorkloadState::Stopping)
+        );
+        let ended = if still_the_expirys {
+            ended
+        } else {
+            ended.and(Err(expiry_deadline_passed()))
+        };
+        match ended {
+            Ok(end) => {
+                let ended = self.authority.now();
+                let end = end.unwrap_or_default();
+                let mut workload = self.workload;
+                workload.observed = Some(observed(WorkloadState::Stopped, ended));
+                workload.last_exit = Some(WorkloadLastExit {
+                    code: end.code,
+                    signal: end.signal,
+                    at: ended,
+                    cause: WorkloadExitCause::LeaseExpired,
+                });
+                let _ = bounded_blocking(&self.slots, || {
+                    self.store.complete_workload(
+                        scope,
+                        op,
+                        &ended.to_rfc3339(),
+                        StatusCode::OK.as_u16(),
+                        &workload,
+                        None,
+                        None,
+                        &[event("workload.lease-expired", op)],
+                    )
+                })
+                .await;
+            }
+            Err(error) => {
+                // The record stays as it is: `stopping`, which a later round ends as the lease's
+                // once no cgroup of the workload is left, or what a route made it.
+                tracing::warn!(workload = %id, code = error.code, "workload lease expiry stop");
+                let (status, detail) = driver_error_detail(op, &error);
+                let at = self.authority.now().to_rfc3339();
+                let _ = bounded_blocking(&self.slots, || {
+                    self.store
+                        .complete_error(scope, op, &at, status.as_u16(), Some(&id), &detail)
+                })
+                .await;
+            }
+        }
+    }
+}
+
+/// The refusal of a lease expiry's stop that outlasted its deadline.
+fn expiry_deadline_passed() -> substrate_host::DriverError {
+    substrate_host::DriverError::failed(
+        "maintenance.driver-timeout",
+        "Maintenance driver operation exceeded its deadline.",
+    )
 }
 
 /// A workload refusal as the wire crate's table states it: its status, class and fixed message.
@@ -1477,7 +1681,7 @@ impl App {
         };
         let snapshot = self.driver.machine().snapshot;
         for (scope, row) in rows {
-            let _guard = self.workload_locks.lock(&row.workload.id).await;
+            let guard = self.workload_locks.lock(&row.workload.id).await;
             let mut workload = row.workload.clone();
             let now = self.authority.now();
             let at = now.to_rfc3339();
@@ -1510,7 +1714,7 @@ impl App {
                 // The lease ended while no daemon ran: its owner is gone, so the lease ends the
                 // workload before anything is spawned again.
                 let _ = run_maintenance_driver(self.driver.workload_clear(&workload.id)).await;
-                self.expire_lease(&scope, row, now).await;
+                self.expire_lease(&scope, row, now, guard).await;
                 continue;
             }
             if state_of(&workload).is_some_and(WorkloadState::is_at_rest) {
@@ -1606,7 +1810,7 @@ impl App {
             return;
         };
         for (scope, row) in rows {
-            let Some(_guard) = self.workload_locks.try_lock(&row.workload.id) else {
+            let Some(guard) = self.workload_locks.try_lock(&row.workload.id) else {
                 continue;
             };
             // Read again under the lock: a route may have moved it since the listing.
@@ -1616,11 +1820,11 @@ impl App {
             else {
                 continue;
             };
-            self.supervise_one(&scope, row).await;
+            self.supervise_one(&scope, row, guard).await;
         }
     }
 
-    async fn supervise_one(&self, scope: &Scope, row: WorkloadRow) {
+    async fn supervise_one(&self, scope: &Scope, row: WorkloadRow, guard: OwnedMutexGuard<()>) {
         let now = self.authority.now();
         if row.workload.desired == WorkloadDesired::Running
             && row
@@ -1628,7 +1832,7 @@ impl App {
                 .lease_expires_at
                 .is_some_and(|ends| ends <= now)
         {
-            self.expire_lease(scope, row, now).await;
+            self.expire_lease(scope, row, now, guard).await;
             return;
         }
         if row.workload.desired == WorkloadDesired::Stopped {
@@ -1721,6 +1925,7 @@ impl App {
         scope: &Scope,
         row: WorkloadRow,
         now: chrono::DateTime<chrono::Utc>,
+        guard: OwnedMutexGuard<()>,
     ) {
         let id = row.workload.id.clone();
         let Some(new) = expiry_operation(scope, &id, now) else {
@@ -1755,39 +1960,29 @@ impl App {
         {
             return;
         }
-        match run_maintenance_driver(self.driver.workload_stop(&id, row.spec.stop_or_default()))
-            .await
-        {
-            Ok(end) => {
-                let ended = self.authority.now();
-                let end = end.unwrap_or_default();
-                workload.observed = Some(observed(WorkloadState::Stopped, ended));
-                workload.last_exit = Some(WorkloadLastExit {
-                    code: end.code,
-                    signal: end.signal,
-                    at: ended,
-                    cause: WorkloadExitCause::LeaseExpired,
-                });
-                let _ = self
-                    .store_io(|| {
-                        self.store.complete_workload(
-                            scope,
-                            &op,
-                            &ended.to_rfc3339(),
-                            StatusCode::OK.as_u16(),
-                            &workload,
-                            None,
-                            None,
-                            &[event("workload.lease-expired", &op)],
-                        )
-                    })
-                    .await;
-            }
-            Err(error) => {
-                tracing::warn!(workload = %id, code = error.code, "workload lease expiry stop");
-                let _ = finish_driver_error(self, scope, "", &op, Some(&id), &error).await;
-            }
-        }
+        // The stop may wait a grace of up to `MAX_WORKLOAD_STOP_GRACE_MS`: it is queued for the
+        // runtime's expiry step, which runs it as its own task. The workload is marked in flight
+        // under its stripe and the stripe let go: the round goes on, no later round settles or
+        // kills the workload before the stop has ended, a route on it waits for the end up to
+        // the deadline, and the other workloads of the stripe wait on nothing.
+        let stop = row.spec.stop_or_default();
+        let deadline =
+            std::time::Duration::from_millis(stop.grace_ms) + self.maintenance_driver_timeout;
+        let mark = self.workload_locks.mark_in_flight(&id, deadline);
+        drop(guard);
+        let expiry = ExpiryStop {
+            driver: Arc::clone(&self.driver),
+            store: Arc::clone(&self.store),
+            slots: Arc::clone(&self.blocking_store_slots),
+            authority: Arc::clone(&self.authority),
+            stripe: self.workload_locks.stripe(&id),
+            scope: scope.clone(),
+            op,
+            workload,
+            stop,
+            deadline,
+        };
+        self.workload_expiries.queue(expiry.run(mark));
     }
 }
 

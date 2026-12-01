@@ -270,10 +270,10 @@
   },
   "files": [
     {
-      "byte_length": 2457,
+      "byte_length": 2508,
       "media_type": "application/json",
       "path": "compatibility.json",
-      "sha256": "4b1966acdbda06a950233c4c70ee943894c3e84eccf3def37ba48a08f570fded"
+      "sha256": "fa0306eb5f47dbd691113192ab03495f2cb8fe5343085b7917f2d7c74dfbd314"
     },
     {
       "byte_length": 87359,
@@ -720,10 +720,10 @@
       "sha256": "873f42318656c22b93b4fb1f3d225e30a967cfc7c765cc6f7d8a3e2f05e47295"
     },
     {
-      "byte_length": 33546,
+      "byte_length": 33603,
       "media_type": "application/json",
       "path": "schemas/common.json",
-      "sha256": "e35d7a8ba4a921a366e406aa5aa0bf0c20c29f8f349b865f844dd5a12f7e5b5f"
+      "sha256": "b1e2171dbdec0e6cb52ce1a50261811a9f5ea664b415dffdde1cea426f315491"
     },
     {
       "byte_length": 1275,
@@ -2913,7 +2913,7 @@
       "byte_length": 4711,
       "media_type": "application/json",
       "path": "vectors/http/workload-deploy-user-id-over-its-bound-is-schema-invalid.json",
-      "sha256": "c404449763191501af9d2a83be20b9e1365b2453ac2b0fd03a0e6c47cbb6e594"
+      "sha256": "b7c9c1f955ef7f85e86f62e047050f768dfb4a078a63c003e562f871fee7db41"
     },
     {
       "byte_length": 4646,
