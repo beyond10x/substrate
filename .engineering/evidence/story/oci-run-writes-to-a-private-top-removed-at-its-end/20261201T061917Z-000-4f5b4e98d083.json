@@ -1,0 +1,12 @@
+{
+  "at": "2026-12-01T06:19:17Z",
+  "actor": "human:operator",
+  "artifact": "story:oci-run-writes-to-a-private-top-removed-at-its-end",
+  "kind": "story",
+  "revision": 9,
+  "change": {
+    "change": "evidence",
+    "kind": "approval",
+    "source": "acceptance critic, three rounds against the workload slices, the SDK client and the open 0.35.0 change: every finding applied (image kind recorded at publish; every run on an OCI image published on 0.36.0 gets the overlay, older ones stay read-only and are guarded; no read-only fallback on deploy, exec, session, start, restart or relaunch; a daemon restart and a second policy end observed; the withheld fact decided on a stand-in bubblewrap; one outcome per item; bundle 0.36.0; the forge overlay probe before implementation)"
+  }
+}
