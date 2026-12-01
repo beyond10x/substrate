@@ -1,0 +1,25 @@
+{
+  "$schema": "schemas/compatibility.json",
+  "contract": "substrate-wire",
+  "development_constraints": [
+    "This development bundle is contract-execution-ready but cannot satisfy a stable dependency.",
+    "Passing the bundle gate proves bundle integrity; it does not claim producer or host-driver conformance.",
+    "No compatibility promise begins before a signed stable release."
+  ],
+  "request_policy": "closed",
+  "response_policy": "closed-route-selected-envelopes",
+  "status": "development",
+  "supported_api_majors": [
+    1,
+    2
+  ],
+  "version": "0.34.0",
+  "client_visible_changes": [
+    "0.34.0 adds two routes and preserves the 58 routes of 0.33.0 (ADR 0056 decisions 2, 5 and 7). It publishes restart by policy and the lease of a workload. The routes are workloads.restart (POST /v1/workloads/{workload_id}/restart) and workloads.lease.renew (POST /v1/workloads/{workload_id}/lease/renew), both keyed and under the exec scope of a hosted listener. A deploy with restart never and no lease_ttl serializes and hashes as on 0.33.0.",
+    "A deploy's restart is never, on-failure or always. Under on-failure a run that ends with any exit status but 0, by a signal, or at a limit is started again after a back-off; exit status 0 ends the workload exited. Under always every end is started again until a stop. The daemon's own stop is never a failure. A stop during the back-off ends it: no run follows.",
+    "The back-off after the k-th consecutive end is WORKLOAD_BACKOFF_BASE_MS (1000) doubled k-1 times, at most WORKLOAD_BACKOFF_MAX_MS (60000). A run of WORKLOAD_STABLE_MS (30000) resets the count. The MAX_WORKLOAD_CONSECUTIVE_RESTARTS (100)th consecutive end ends the workload failed, with no run after it and an event workload.failed without a refusal; a start resets the count.",
+    "The observed state backoff is the wait between an end and the next run; the event workload.backoff records it with last_exit, and workload.running the run after it. A restart by policy is no operation: it writes no ledger row, counts one in restarts, and its events name the operation that started the run as their cause.",
+    "workloads.restart stops the workload's run, then starts a new run under the same operation, counting it in restarts, whatever the state. A stop that fails starts nothing. A deploy may name lease_ttl, an integer of 1000 to 86400000 milliseconds; the record then states lease_ttl and lease_expires_at. workloads.lease.renew takes {ttl_ms} in the same bounds and moves lease_expires_at to ttl_ms from now.",
+    "Unrenewed, a lease ends in a stop by the daemon: a workloads.stop operation under the daemon's own actor, durable before the run is signalled, whose events are workload.stopping and workload.lease-expired; the record stays, desired stopped, state stopped, last_exit cause lease-expired. A renewal of a workload whose lease ended, that holds none, or that is stopped is lease.expired (409); a restart or a renewal of a workload of no or another subject is workload.not-found (404), each with a vector, recorded as refused."
+  ]
+}

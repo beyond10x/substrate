@@ -485,6 +485,21 @@ impl Store {
         let connection = self.connection.lock();
         Ok(load_operation(&connection, scope, operation)?.map(|value| value.record))
     }
+
+    /// The rows of the operation ledger the subject of `scope` holds, as its usage counts them.
+    pub fn ledger_rows(&self, scope: &Scope) -> Result<u64, StoreError> {
+        let connection = self.connection.lock();
+        let rows = connection
+            .query_row(
+                "SELECT row_count FROM operation_ledger_usage
+                 WHERE deployment = ?1 AND subject = ?2",
+                params![scope.deployment, scope.subject],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?
+            .unwrap_or_default();
+        crate::to_u64(rows)
+    }
 }
 
 pub(crate) fn parse_operation_state(value: &str) -> Result<OperationState, StoreError> {

@@ -1,0 +1,67 @@
+{
+  "$id": "urn:b10x:substrate-wire:0.34.0:input:images-create",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Creates the subject's receiving record of an image by its digest and size, durable before any byte is received (ADR 0055 decision 2). kind is archive (the default: one gzip or plain tar named by the sha256 of its bytes) or oci (ADR 0059 decisions 2 and 3: the digest names the image manifest, and size_bytes is every blob of the image summed: the manifest, its config and its layers). A second create of a digest the subject holds answers that record; another size is image.size-mismatch.",
+  "properties": {
+    "digest": {
+      "$ref": "../common.json#/$defs/image-digest"
+    },
+    "kind": {
+      "description": "What the digest names (ADR 0059 decision 2): archive, the default, or oci, an OCI image manifest or a Docker image manifest version 2 schema 2. An oci create needs the image.oci fact, else image.oci-unserved at kind.",
+      "enum": [
+        "archive",
+        "oci"
+      ],
+      "type": "string"
+    },
+    "size_bytes": {
+      "maximum": 104857600,
+      "minimum": 1,
+      "type": "integer"
+    }
+  },
+  "required": [
+    "digest",
+    "size_bytes"
+  ],
+  "title": "images-create operation input",
+  "type": "object",
+  "x-b10x-refusals": [
+    {
+      "class": "refused",
+      "code": "image.digest-invalid",
+      "status": 422
+    },
+    {
+      "class": "unserved",
+      "code": "image.archive-unserved",
+      "status": 501
+    },
+    {
+      "class": "unserved",
+      "code": "image.oci-unserved",
+      "status": 501
+    },
+    {
+      "class": "exhausted",
+      "code": "image.archive-limit",
+      "status": 429
+    },
+    {
+      "class": "refused",
+      "code": "image.size-mismatch",
+      "status": 422
+    },
+    {
+      "class": "exhausted",
+      "code": "image.limit",
+      "status": 429
+    },
+    {
+      "class": "exhausted",
+      "code": "image.store-full",
+      "status": 429
+    }
+  ]
+}

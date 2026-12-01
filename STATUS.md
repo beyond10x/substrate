@@ -19,7 +19,7 @@ Release `0.25.0` is at commit `ca9cdc4`, tag-push release run
 [`45116015427`](https://github.com/beyond10x/substrate/actions/runs/45116015427), and release
 `0.24.0` at commit `85da2e2`, tag-push release run
 [`45025006989`](https://github.com/beyond10x/substrate/actions/runs/45025006989).
-Release `0.29.0` advertises `substrate-wire/0.33.0` (`ADVERTISED_CONTRACT_BUNDLE` in
+Release `0.29.0` advertises `substrate-wire/0.34.0` (`ADVERTISED_CONTRACT_BUNDLE` in
 `crates/substrate-wire/src/lib.rs`). The release before it, `0.28.0`, advertised the same
 bundle at its tag; `0.27.0` advertised `substrate-wire/0.28.0`. `cargo xtask check-docs` holds these lines, and
 the two below that name the latest tag and release, to the workspace version. The rows below were
@@ -284,7 +284,8 @@ trust this page.
   the result bound of ADR 0053 (`contracts/substrate-wire/0.28.0/compatibility.json`), and `0.29.0` preserves them, adding the executable lists of design 37 (`contracts/substrate-wire/0.29.0/compatibility.json`). Git workspace sources are no longer absent: 0.16.0 added the conditional
   `workspace.git` capability and the two Git observation routes. Workloads are no longer absent either:
   `0.33.0` adds the seven workload routes of ADR 0056's first slice, served on the host driver
-  (`contracts/substrate-wire/0.33.0/compatibility.json`). The
+  (`contracts/substrate-wire/0.33.0/compatibility.json`), and `0.34.0` adds restart by policy, the
+  restart route and the lease (`contracts/substrate-wire/0.34.0/compatibility.json`). The
   development session is the sole phase-4 byte-plane slice, in two modes: raw pipes under
   [ADR 0007](adr/0007-protocol-processes-use-raw-pipe-sessions.md) and a terminal under
   [ADR 0019](adr/0019-pty-is-a-second-session-mode.md).

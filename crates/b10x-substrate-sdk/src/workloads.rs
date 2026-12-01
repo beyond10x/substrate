@@ -1,6 +1,6 @@
-//! The workload client (ADR 0056, bundle `0.33.0`): a deploy built by [`WorkloadBuilder`], a
-//! read and a list, a stop, a start and a delete, the log ring, and the `workload.*` events of one
-//! workload. Every mutation is keyed by an operation id and replays its stored outcome on a retry.
+//! The workload client (ADR 0056, bundles `0.33.0` and `0.34.0`): a deploy built by
+//! [`WorkloadBuilder`], a read and a list, a stop, a start, a restart, a lease renewal and a
+//! delete, the log ring, and the `workload.*` events of one workload. Every mutation is keyed by an operation id and replays its stored outcome on a retry.
 
 use std::collections::BTreeMap;
 
@@ -25,6 +25,7 @@ pub struct WorkloadBuilder {
     limits: Option<substrate_wire::WorkloadLimits>,
     labels: BTreeMap<String, String>,
     apertures: Vec<String>,
+    lease: Option<std::time::Duration>,
     operation_id: Option<String>,
 }
 
@@ -54,6 +55,7 @@ impl WorkloadBuilder {
         self
     }
 
+    /// The restart policy; [`WorkloadRestart::Never`] when not named.
     pub fn restart(mut self, restart: WorkloadRestart) -> Self {
         self.restart = restart;
         self
@@ -74,6 +76,14 @@ impl WorkloadBuilder {
     /// as the wire's `aperture`, several as its `apertures` list.
     pub fn aperture(mut self, name: impl Into<String>) -> Self {
         self.apertures.push(name.into());
+        self
+    }
+
+    /// The lease of the workload, whole milliseconds of 1,000 to 86,400,000: unless renewed
+    /// ([`Client::renew_workload_lease`]), the daemon stops the workload once it ends. No lease
+    /// when not named.
+    pub fn lease(mut self, ttl: std::time::Duration) -> Self {
+        self.lease = Some(ttl);
         self
     }
 
@@ -108,6 +118,7 @@ impl WorkloadBuilder {
             labels: self.labels,
             aperture,
             apertures,
+            lease_ttl: self.lease.map(lease_millis),
         };
         let (_, workload): (_, substrate_wire::Workload) = self
             .client
@@ -131,6 +142,7 @@ impl Client {
             limits: None,
             labels: BTreeMap::new(),
             apertures: Vec::new(),
+            lease: None,
             operation_id: None,
         }
     }
@@ -169,6 +181,37 @@ impl Client {
         operation_id: Option<String>,
     ) -> Result<WorkloadObservation, SdkError> {
         self.workload_verb(id.as_ref(), "start", operation_id).await
+    }
+
+    /// Restarts the workload `id` under one operation: its run stopped, then a new run started,
+    /// `restarts` counting it. A stop that fails starts nothing.
+    pub async fn restart_workload(
+        &self,
+        id: impl AsRef<str>,
+        operation_id: Option<String>,
+    ) -> Result<WorkloadObservation, SdkError> {
+        self.workload_verb(id.as_ref(), "restart", operation_id)
+            .await
+    }
+
+    /// Renews the lease of the workload `id` to end `ttl` from now (1,000 to 86,400,000 whole
+    /// milliseconds). A workload without a live lease is `lease.expired`.
+    pub async fn renew_workload_lease(
+        &self,
+        id: impl AsRef<str>,
+        ttl: std::time::Duration,
+        operation_id: Option<String>,
+    ) -> Result<WorkloadObservation, SdkError> {
+        let path = format!(
+            "/v1/workloads/{}/lease/renew",
+            id_segment(IdKind::Workload, id.as_ref())?
+        );
+        let input = substrate_wire::LeaseRenewInput {
+            ttl_ms: lease_millis(ttl),
+        };
+        let (_, workload): (_, substrate_wire::Workload) =
+            self.mutation("POST", &path, &input, operation_id).await?;
+        Ok(workload.into())
     }
 
     /// Deletes the workload `id` with its log ring; a workload that may still have a process is
@@ -243,4 +286,10 @@ impl Client {
             .await?;
         Ok(workload.into())
     }
+}
+
+/// A lease in whole milliseconds; one beyond `u64` is sent as `u64::MAX`, which the daemon
+/// refuses as out of bounds.
+fn lease_millis(ttl: std::time::Duration) -> u64 {
+    u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX)
 }

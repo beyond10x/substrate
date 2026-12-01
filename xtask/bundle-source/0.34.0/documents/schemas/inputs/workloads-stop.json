@@ -1,0 +1,17 @@
+{
+  "$id": "urn:b10x:substrate-wire:0.34.0:input:workloads-stop",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Stops the workload (ADR 0056 decision 5): desired stopped, SIGTERM to its cgroup, WORKLOAD_STOP_GRACE_MS, cgroup.kill, emptiness observed, stopped. A stopped workload answers its record unchanged.",
+  "properties": {},
+  "required": [],
+  "title": "workloads-stop operation input",
+  "type": "object",
+  "x-b10x-refusals": [
+    {
+      "class": "refused",
+      "code": "workload.not-found",
+      "status": 404
+    }
+  ]
+}

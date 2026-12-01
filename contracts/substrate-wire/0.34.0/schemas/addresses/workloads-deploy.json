@@ -1,0 +1,9 @@
+{
+  "$id": "urn:b10x:substrate-wire:0.34.0:address:workloads-deploy",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {},
+  "required": [],
+  "title": "workloads-deploy normalized route address",
+  "type": "object"
+}

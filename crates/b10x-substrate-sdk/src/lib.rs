@@ -2582,7 +2582,7 @@ mod tests {
         let socket = temporary.path().join("daemon.sock");
         let listener = UnixListener::bind(&socket).expect("bind fake daemon");
         let vector: Value = serde_json::from_str(include_str!(
-            "../../../contracts/substrate-wire/0.33.0/vectors/http/machine-probe.json"
+            "../../../contracts/substrate-wire/0.34.0/vectors/http/machine-probe.json"
         ))
         .expect("machine vector");
         let machine = serde_json::to_vec(
@@ -2732,7 +2732,7 @@ mod tests {
         let socket = temporary.path().join("daemon.sock");
         let listener = UnixListener::bind(&socket).expect("bind fake daemon");
         let vector: Value = serde_json::from_str(include_str!(
-            "../../../contracts/substrate-wire/0.33.0/vectors/http/machine-probe.json"
+            "../../../contracts/substrate-wire/0.34.0/vectors/http/machine-probe.json"
         ))
         .expect("machine vector");
         let machine = serde_json::to_vec(
@@ -2898,7 +2898,7 @@ mod tests {
         let socket = temporary.path().join("daemon.sock");
         let listener = UnixListener::bind(&socket).expect("bind fake daemon");
         let vector: Value = serde_json::from_str(include_str!(
-            "../../../contracts/substrate-wire/0.33.0/vectors/http/machine-probe.json"
+            "../../../contracts/substrate-wire/0.34.0/vectors/http/machine-probe.json"
         ))
         .expect("machine vector");
         let machine = serde_json::to_vec(
@@ -2989,14 +2989,14 @@ mod tests {
 
     /// The operation id of a workload mutation whose first answer is lost.
     const LOST_WORKLOAD_OPERATION: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAW";
-    /// The id of the workload in the `0.33.0` deploy vector.
+    /// The id of the workload in the `0.34.0` deploy vector.
     const VECTOR_WORKLOAD: &str = "wl_01JADR0056VECTOR0000000001";
 
-    /// The answer of the `0.33.0` machine probe vector.
+    /// The answer of the `0.34.0` machine probe vector.
     fn machine_answer() -> Vec<u8> {
         serde_json::to_vec(
             serde_json::from_str::<Value>(include_str!(
-                "../../../contracts/substrate-wire/0.33.0/vectors/http/machine-probe.json"
+                "../../../contracts/substrate-wire/0.34.0/vectors/http/machine-probe.json"
             ))
             .expect("machine vector")
             .pointer("/expected/response/body")
@@ -3005,10 +3005,10 @@ mod tests {
         .expect("machine response JSON")
     }
 
-    /// The running workload `workloads.deploy` answers in its `0.33.0` vector.
+    /// The running workload `workloads.deploy` answers in its `0.34.0` vector.
     fn vector_workload() -> Value {
         serde_json::from_str::<Value>(include_str!(
-            "../../../contracts/substrate-wire/0.33.0/vectors/http/workload-deploy-answers-a-running-workload.json"
+            "../../../contracts/substrate-wire/0.34.0/vectors/http/workload-deploy-answers-a-running-workload.json"
         ))
         .expect("deploy vector")
         .pointer("/expected/response/body/result")
@@ -3022,7 +3022,7 @@ mod tests {
     #[tokio::test]
     async fn a_workload_event_page_without_its_events_says_how_far_the_feed_was_read() {
         let vector: Value = serde_json::from_str(include_str!(
-            "../../../contracts/substrate-wire/0.33.0/vectors/http/event-list.json"
+            "../../../contracts/substrate-wire/0.34.0/vectors/http/event-list.json"
         ))
         .expect("event list vector");
         let body = vector
@@ -3068,7 +3068,7 @@ mod tests {
         assert_eq!(page.next_cursor, cursor);
     }
 
-    /// The deploy of the `0.33.0` deploy vector, built with the SDK's builder.
+    /// The deploy of the `0.34.0` deploy vector, built with the SDK's builder.
     fn vector_deploy(client: &Client) -> WorkloadBuilder {
         client
             .workload("web")
@@ -3249,8 +3249,8 @@ mod tests {
     }
 
     /// `story:sdk-drives-workload-routes` item 9: each refusal of ADR 0056 decision 10 that
-    /// `0.33.0` serves reaches the caller as its code and its HTTP status. A stub answers the call
-    /// of each row with the status and the error body of that code's `0.33.0` HTTP vector. The
+    /// `0.34.0` serves reaches the caller as its code and its HTTP status. A stub answers the call
+    /// of each row with the status and the error body of that code's `0.34.0` HTTP vector. The
     /// table holds one row per served code: the wire's workload refusals, the shape refusal and
     /// the four image refusals a deploy reaches.
     #[tokio::test]
@@ -3267,77 +3267,77 @@ mod tests {
                 "request.schema-invalid",
                 Call::Deploy,
                 include_str!(
-                    "../../../contracts/substrate-wire/0.33.0/vectors/http/strict-request.json"
+                    "../../../contracts/substrate-wire/0.34.0/vectors/http/strict-request.json"
                 ),
             ),
             (
                 substrate_wire::WORKLOAD_UNSERVED,
                 Call::Deploy,
                 include_str!(
-                    "../../../contracts/substrate-wire/0.33.0/vectors/http/workload-deploy-without-the-fact-is-unserved.json"
+                    "../../../contracts/substrate-wire/0.34.0/vectors/http/workload-deploy-without-the-fact-is-unserved.json"
                 ),
             ),
             (
                 substrate_wire::WORKLOAD_LIMIT,
                 Call::Deploy,
                 include_str!(
-                    "../../../contracts/substrate-wire/0.33.0/vectors/http/workload-deploy-beyond-32-workloads-is-a-limit.json"
+                    "../../../contracts/substrate-wire/0.34.0/vectors/http/workload-deploy-beyond-32-workloads-is-a-limit.json"
                 ),
             ),
             (
                 substrate_wire::WORKLOAD_CPU_OVER_CEILING,
                 Call::Deploy,
                 include_str!(
-                    "../../../contracts/substrate-wire/0.33.0/vectors/http/workload-deploy-over-the-cpu-ceiling-is-refused.json"
+                    "../../../contracts/substrate-wire/0.34.0/vectors/http/workload-deploy-over-the-cpu-ceiling-is-refused.json"
                 ),
             ),
             (
                 substrate_wire::WORKLOAD_NAME_TAKEN,
                 Call::Deploy,
                 include_str!(
-                    "../../../contracts/substrate-wire/0.33.0/vectors/http/workload-deploy-of-a-name-in-use-is-taken.json"
+                    "../../../contracts/substrate-wire/0.34.0/vectors/http/workload-deploy-of-a-name-in-use-is-taken.json"
                 ),
             ),
             (
                 substrate_wire::IMAGE_NOT_FOUND,
                 Call::Deploy,
                 include_str!(
-                    "../../../contracts/substrate-wire/0.33.0/vectors/http/image-get-of-no-record-is-not-found.json"
+                    "../../../contracts/substrate-wire/0.34.0/vectors/http/image-get-of-no-record-is-not-found.json"
                 ),
             ),
             (
                 substrate_wire::IMAGE_ARCHIVE_UNSERVED,
                 Call::Deploy,
                 include_str!(
-                    "../../../contracts/substrate-wire/0.33.0/vectors/http/image-create-without-the-fact-is-unserved.json"
+                    "../../../contracts/substrate-wire/0.34.0/vectors/http/image-create-without-the-fact-is-unserved.json"
                 ),
             ),
             (
                 substrate_wire::IMAGE_MOUNT_TARGET_ABSENT,
                 Call::Deploy,
                 include_str!(
-                    "../../../contracts/substrate-wire/0.33.0/vectors/http/image-start-with-a-mount-beneath-an-absent-path-is-refused.json"
+                    "../../../contracts/substrate-wire/0.34.0/vectors/http/image-start-with-a-mount-beneath-an-absent-path-is-refused.json"
                 ),
             ),
             (
                 substrate_wire::IMAGE_ENV_PWD_UNSERVED,
                 Call::Deploy,
                 include_str!(
-                    "../../../contracts/substrate-wire/0.33.0/vectors/http/image-start-setting-pwd-is-refused.json"
+                    "../../../contracts/substrate-wire/0.34.0/vectors/http/image-start-setting-pwd-is-refused.json"
                 ),
             ),
             (
                 substrate_wire::WORKLOAD_NOT_FOUND,
                 Call::Get,
                 include_str!(
-                    "../../../contracts/substrate-wire/0.33.0/vectors/http/workload-get-of-no-workload-is-not-found.json"
+                    "../../../contracts/substrate-wire/0.34.0/vectors/http/workload-get-of-no-workload-is-not-found.json"
                 ),
             ),
             (
                 substrate_wire::WORKLOAD_NOT_STOPPED,
                 Call::Delete,
                 include_str!(
-                    "../../../contracts/substrate-wire/0.33.0/vectors/http/workload-delete-of-a-running-workload-is-not-stopped.json"
+                    "../../../contracts/substrate-wire/0.34.0/vectors/http/workload-delete-of-a-running-workload-is-not-stopped.json"
                 ),
             ),
         ];
@@ -3486,7 +3486,7 @@ mod tests {
         let socket = temporary.path().join("daemon.sock");
         let listener = UnixListener::bind(&socket).expect("bind fake daemon");
         let vector: Value = serde_json::from_str(include_str!(
-            "../../../contracts/substrate-wire/0.33.0/vectors/http/machine-probe.json"
+            "../../../contracts/substrate-wire/0.34.0/vectors/http/machine-probe.json"
         ))
         .expect("machine vector");
         let machine = serde_json::to_vec(
@@ -3645,7 +3645,7 @@ mod tests {
         let socket = temporary.path().join("daemon.sock");
         let listener = UnixListener::bind(&socket).expect("bind fake daemon");
         let vector: Value = serde_json::from_str(include_str!(
-            "../../../contracts/substrate-wire/0.33.0/vectors/http/machine-probe.json"
+            "../../../contracts/substrate-wire/0.34.0/vectors/http/machine-probe.json"
         ))
         .expect("machine vector");
         let machine = serde_json::to_vec(
@@ -3820,7 +3820,7 @@ mod tests {
         let socket = temporary.path().join("daemon.sock");
         let listener = UnixListener::bind(&socket).expect("bind fake daemon");
         let vector: Value = serde_json::from_str(include_str!(
-            "../../../contracts/substrate-wire/0.33.0/vectors/http/machine-probe.json"
+            "../../../contracts/substrate-wire/0.34.0/vectors/http/machine-probe.json"
         ))
         .expect("machine vector");
         let machine = serde_json::to_vec(
@@ -4019,7 +4019,7 @@ mod tests {
         let socket = temporary.path().join("daemon.sock");
         let listener = UnixListener::bind(&socket).expect("bind fake daemon");
         let vector: Value = serde_json::from_str(include_str!(
-            "../../../contracts/substrate-wire/0.33.0/vectors/http/machine-probe.json"
+            "../../../contracts/substrate-wire/0.34.0/vectors/http/machine-probe.json"
         ))
         .expect("machine vector");
         let machine = serde_json::to_vec(
@@ -4225,7 +4225,7 @@ mod tests {
         let listener = UnixListener::bind(&socket).expect("bind fake daemon");
         let machine = serde_json::to_vec(
             serde_json::from_str::<Value>(include_str!(
-                "../../../contracts/substrate-wire/0.33.0/vectors/http/machine-probe.json"
+                "../../../contracts/substrate-wire/0.34.0/vectors/http/machine-probe.json"
             ))
             .expect("machine vector")
             .pointer("/expected/response/body")
@@ -4271,7 +4271,7 @@ mod tests {
             .into(),
         };
         let exec_vector = result_of(include_str!(
-            "../../../contracts/substrate-wire/0.33.0/vectors/http/exec-get.json"
+            "../../../contracts/substrate-wire/0.34.0/vectors/http/exec-get.json"
         ));
         let exec_of = |word: &str| {
             let mut observed = exec_vector.clone();
@@ -4284,7 +4284,7 @@ mod tests {
             }
         };
         let session_vector = result_of(include_str!(
-            "../../../contracts/substrate-wire/0.33.0/vectors/http/pipe-session-start.json"
+            "../../../contracts/substrate-wire/0.34.0/vectors/http/pipe-session-start.json"
         ));
         let session_of = |word: &str| {
             let mut observed = session_vector.clone();

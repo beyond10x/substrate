@@ -10,10 +10,17 @@
 //! runs, their cgroups and the ring of each workload, reached through the `Driver` port only
 //! (invariant 4).
 //!
-//! The daemon's application code spawns no task. A relaunch after a daemon restart and the end of
-//! a run are recorded by the maintenance round ([`App::supervise_workloads`]), which asks the
-//! driver what it observed of each workload and writes each transition with its event. The first
-//! round, and the first workload route, run the reconcile pass of decision 8 once.
+//! The daemon's application code spawns no task. A relaunch after a daemon restart, the end of a
+//! run and a restart by policy are recorded by the maintenance round
+//! ([`App::supervise_workloads`]), which asks the driver what it observed of each workload and
+//! writes each transition with its event. The first round, and the first workload route, run the
+//! reconcile pass of decision 8 once.
+//!
+//! A restart by policy (bundle `0.34.0`) is not an operation: it writes the record and its events
+//! `workload.backoff` and `workload.running`, caused by the operation that started the run, and
+//! no ledger row. A lease that ends is: the round reserves a `workloads.stop` row under
+//! [`WORKLOAD_SUPERVISOR_ACTOR`] before the driver's stop, and completes it with the record and
+//! `workload.lease-expired`.
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash as _, Hasher as _};
@@ -24,12 +31,13 @@ use axum::body::Body;
 use axum::extract::{Path, RawQuery, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
+use serde::de::DeserializeOwned;
 use substrate_host::{WorkloadObservation, WorkloadRun, WorkloadRunEnd};
-use substrate_store::{Scope, WorkloadEvent, WorkloadRow};
+use substrate_store::{NewOperation, Reservation, Scope, WorkloadEvent, WorkloadRow};
 use substrate_wire::{
-    EmptyInput, Success, Workload, WorkloadAbsence, WorkloadDeployInput, WorkloadDesired,
-    WorkloadExitCause, WorkloadLastExit, WorkloadList, WorkloadLogLine, WorkloadLogs,
-    WorkloadObserved, WorkloadState,
+    EmptyInput, ErrorClass, LeaseRenewInput, Success, Workload, WorkloadAbsence,
+    WorkloadDeployInput, WorkloadDesired, WorkloadExitCause, WorkloadLastExit, WorkloadList,
+    WorkloadLogLine, WorkloadLogs, WorkloadObserved, WorkloadState,
 };
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
@@ -45,6 +53,9 @@ use super::{App, Identity};
 
 /// The lock stripes workload mutations of one id share.
 const WORKLOAD_LOCK_STRIPES: usize = 64;
+
+/// The actor of the operations the daemon originates for a workload whose lease ended.
+pub(crate) const WORKLOAD_SUPERVISOR_ACTOR: &str = "workload-supervisor";
 
 /// The locks of the workload routes: one stripe per workload id, held by a mutation and by the
 /// round that records an observation, and one admission lock a deploy takes, so two deploys
@@ -267,6 +278,30 @@ fn state_of(workload: &Workload) -> Option<WorkloadState> {
     workload.observed.map(|observed| observed.state)
 }
 
+/// The transitions a round missed between the record's run `recorded`, read `state`, and an
+/// observation of the later run `run` the restart policy started: the back-off after the
+/// record's run unless the record reads it already, then each later run's start, with a back-off
+/// between two of them. A run that ended before any round saw it running still ran. Empty when
+/// `run` is not later than `recorded`. At most
+/// [`substrate_wire::MAX_WORKLOAD_CONSECUTIVE_RESTARTS`] runs follow one start, so the list is
+/// bounded.
+fn missed_restarts(state: Option<WorkloadState>, recorded: u64, run: u64) -> Vec<&'static str> {
+    let mut missed = Vec::new();
+    if run <= recorded {
+        return missed;
+    }
+    if state != Some(WorkloadState::Backoff) {
+        missed.push("workload.backoff");
+    }
+    for later in recorded + 1..=run {
+        if later > recorded + 1 {
+            missed.push("workload.backoff");
+        }
+        missed.push("workload.running");
+    }
+    missed
+}
+
 /// The record a deploy of `spec` writes before dispatch: desired `running`, `starting`.
 fn deployed(id: String, spec: &WorkloadDeployInput, at: chrono::DateTime<chrono::Utc>) -> Workload {
     Workload {
@@ -285,7 +320,17 @@ fn deployed(id: String, spec: &WorkloadDeployInput, at: chrono::DateTime<chrono:
         last_exit: None,
         applied: None,
         created_at: at,
+        lease_ttl: spec.lease_ttl,
+        lease_expires_at: spec.lease_ttl.and_then(|ttl| lease_end(at, ttl)),
     }
+}
+
+/// When a lease of `ttl_ms` taken at `at` ends.
+fn lease_end(
+    at: chrono::DateTime<chrono::Utc>,
+    ttl_ms: u64,
+) -> Option<chrono::DateTime<chrono::Utc>> {
+    at.checked_add_signed(chrono::Duration::milliseconds(i64::try_from(ttl_ms).ok()?))
 }
 
 /// The end of a run as `last_exit`: a limit first, then a signal, else the exit status.
@@ -576,15 +621,64 @@ async fn admit(
     body: Body,
     refusal: impl FnOnce(&App, &WorkloadRow) -> Option<&'static str>,
 ) -> Result<Admitted, Response> {
+    admit_input::<EmptyInput>(
+        app,
+        identity,
+        headers,
+        kind,
+        method,
+        id,
+        raw_query,
+        body,
+        |_| Ok(()),
+        refusal,
+    )
+    .await
+    .map(|(admitted, _)| admitted)
+}
+
+/// The refusal `code` of an existing record, recorded before dispatch: a workload refusal of the
+/// wire crate's table, or `lease.expired` of a renewal.
+fn record_refusal(request_id: &str, operation: &str, code: &str) -> Response {
+    if code == substrate_wire::LEASE_EXPIRED {
+        return failure(
+            StatusCode::CONFLICT,
+            request_id,
+            Some(operation),
+            ErrorClass::Conflict,
+            substrate_wire::LEASE_EXPIRED,
+            "An expired lease cannot be renewed.",
+            Some("lease"),
+            false,
+        );
+    }
+    workload_failure(request_id, Some(operation), code, "workload")
+}
+
+/// [`admit`] of a mutation whose body is `T`: `bounds` answers the member a value out of its
+/// bounds is `request.schema-invalid` at, before the record is read.
+#[allow(clippy::too_many_arguments)] // The route's envelope, carried to one admission.
+async fn admit_input<T: DeserializeOwned + Clone>(
+    app: &App,
+    identity: &Identity,
+    headers: &HeaderMap,
+    kind: &str,
+    method: &str,
+    id: &str,
+    raw_query: Option<&str>,
+    body: Body,
+    bounds: impl FnOnce(&T) -> Result<(), &'static str>,
+    refusal: impl FnOnce(&App, &WorkloadRow) -> Option<&'static str>,
+) -> Result<(Admitted, T), Response> {
     let request_id = request_id(app, headers);
     let address = match kind {
         "workloads.delete" => format!("/v1/workloads/{id}"),
         _ => format!(
             "/v1/workloads/{id}/{}",
-            kind.trim_start_matches("workloads.")
+            kind.trim_start_matches("workloads.").replace('.', "/")
         ),
     };
-    let mutation = decode_mutation::<EmptyInput>(
+    let mutation = decode_mutation::<T>(
         app,
         identity,
         kind,
@@ -596,6 +690,20 @@ async fn admit(
     )
     .await?;
     let op = mutation.op.clone();
+    if let Err(member) = bounds(&mutation.input) {
+        let response = schema_invalid(&request_id, Some(&op), member);
+        return Err(refuse(
+            app,
+            identity,
+            &request_id,
+            kind,
+            method,
+            &address,
+            &mutation,
+            response,
+        )
+        .await);
+    }
     app.reconcile_workloads().await;
     let scope = app.scope(identity);
     let guard = app.workload_locks.lock(id).await;
@@ -618,7 +726,7 @@ async fn admit(
         Err(error) => return Err(store_failure(&request_id, Some(&op), &error)),
     };
     if let Some(code) = refusal(app, &row) {
-        let response = workload_failure(&request_id, Some(&op), code, "workload");
+        let response = record_refusal(&request_id, &op, code);
         return Err(refuse(
             app,
             identity,
@@ -646,13 +754,17 @@ async fn admit(
     {
         return Err(response);
     }
-    Ok(Admitted {
-        scope,
-        row,
-        op,
-        request_id,
-        _guard: guard,
-    })
+    let input = mutation.input.clone();
+    Ok((
+        Admitted {
+            scope,
+            row,
+            op,
+            request_id,
+            _guard: guard,
+        },
+        input,
+    ))
 }
 
 /// Completes `admitted` with `workload` and `events` at 200.
@@ -692,8 +804,8 @@ async fn finish(
 }
 
 /// `POST /v1/workloads/{id}/stop`, `workloads.stop` (decision 5): desired `stopped`,
-/// `stopping`, the driver's stop, `stopped`. From `exited` or `failed` straight to `stopped`;
-/// a stopped workload answers its record unchanged.
+/// `stopping`, the driver's stop, `stopped`. From `exited`, `failed` or `backoff` straight to
+/// `stopped`; a stopped workload answers its record unchanged.
 pub(super) async fn workload_stop(
     State(app): State<Arc<App>>,
     Extension(identity): Extension<Identity>,
@@ -725,8 +837,11 @@ pub(super) async fn workload_stop(
         return finish(&app, &admitted, workload, None, None, &[]).await;
     }
     workload.desired = WorkloadDesired::Stopped;
-    if matches!(state, Some(WorkloadState::Exited | WorkloadState::Failed)) {
-        // No run exists; the driver's stop settles what it observes of the workload.
+    if matches!(
+        state,
+        Some(WorkloadState::Exited | WorkloadState::Failed | WorkloadState::Backoff)
+    ) {
+        // No run exists (a back-off waits for none); the driver's stop settles what it observes of the workload.
         let _ = app.driver.workload_stop(&id).await;
         workload.observed = Some(observed(WorkloadState::Stopped, app.authority.now()));
         return finish(
@@ -896,6 +1011,187 @@ pub(super) async fn workload_start(
             .await
         }
     }
+}
+
+/// `POST /v1/workloads/{id}/restart`, `workloads.restart` (bundle `0.34.0`): the driver's stop,
+/// then a new run, under this one operation, `restarts` counting it, whatever the state. A stop
+/// that fails starts nothing and leaves the record as it was; a start that fails after the stop
+/// leaves the workload `stopped`.
+#[allow(clippy::too_many_lines)] // The stop, the start and both of their failures, in order.
+pub(super) async fn workload_restart(
+    State(app): State<Arc<App>>,
+    Extension(identity): Extension<Identity>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    RawQuery(raw_query): RawQuery,
+    body: Body,
+) -> Response {
+    let admitted = match admit(
+        &app,
+        &identity,
+        &headers,
+        "workloads.restart",
+        "POST",
+        &id,
+        raw_query.as_deref(),
+        body,
+        |_, _| None,
+    )
+    .await
+    {
+        Ok(admitted) => admitted,
+        Err(response) => return response,
+    };
+    let op = admitted.op.clone();
+    let previous = admitted.row.clone();
+    let mut workload = previous.workload.clone();
+    let end = match app.driver.workload_stop(&id).await {
+        Ok(end) => end,
+        Err(error) => {
+            return finish_driver_error(
+                &app,
+                &admitted.scope,
+                &admitted.request_id,
+                &op,
+                Some(&id),
+                &error,
+            )
+            .await;
+        }
+    };
+    let now = app.authority.now();
+    if let Some(end) = end {
+        workload.last_exit = Some(WorkloadLastExit {
+            code: end.code,
+            signal: end.signal,
+            at: now,
+            cause: WorkloadExitCause::Stop,
+        });
+    }
+    let run = previous.run + 1;
+    if previous.run > 0 {
+        workload.restarts += 1;
+    }
+    workload.desired = WorkloadDesired::Running;
+    workload.observed = Some(observed(WorkloadState::Starting, now));
+    workload.applied = None;
+    if let Err(error) = app
+        .store_io(|| {
+            app.store.write_workload(
+                &admitted.scope,
+                &workload,
+                Some(&op),
+                Some(run),
+                &[],
+                &now.to_rfc3339(),
+            )
+        })
+        .await
+    {
+        return store_failure(&admitted.request_id, Some(&op), &error);
+    }
+    let dispatched = WorkloadRun {
+        id: id.clone(),
+        run,
+        spec: previous.spec.clone(),
+        capability_snapshot: app.driver.machine().snapshot,
+    };
+    match app.driver.workload_start(&dispatched).await {
+        Ok(applied) => {
+            workload.observed = Some(observed(WorkloadState::Running, app.authority.now()));
+            workload.applied = Some(applied);
+            finish(
+                &app,
+                &admitted,
+                workload,
+                Some(&op),
+                Some(run),
+                &[event("workload.running", &op)],
+            )
+            .await
+        }
+        Err(error) => {
+            // The stop happened and nothing runs: the workload is stopped, its run not counted.
+            let at = app.authority.now();
+            let mut stopped = previous.workload.clone();
+            stopped.desired = WorkloadDesired::Stopped;
+            stopped.observed = Some(observed(WorkloadState::Stopped, at));
+            stopped.applied = None;
+            stopped.last_exit = workload.last_exit.clone().or(stopped.last_exit);
+            if let Err(store_error) = app
+                .store_io(|| {
+                    app.store.write_workload(
+                        &admitted.scope,
+                        &stopped,
+                        Some(&op),
+                        Some(previous.run),
+                        &[event("workload.stopped", &op)],
+                        &at.to_rfc3339(),
+                    )
+                })
+                .await
+            {
+                return store_failure(&admitted.request_id, Some(&op), &store_error);
+            }
+            finish_driver_error(
+                &app,
+                &admitted.scope,
+                &admitted.request_id,
+                &op,
+                Some(&id),
+                &error,
+            )
+            .await
+        }
+    }
+}
+
+/// Whether `workload` holds a lease that has not ended at `now`: one was taken, it is not past,
+/// and the workload is not stopped.
+fn lease_is_live(workload: &Workload, now: chrono::DateTime<chrono::Utc>) -> bool {
+    workload.desired == WorkloadDesired::Running
+        && workload.lease_expires_at.is_some_and(|ends| ends > now)
+}
+
+/// `POST /v1/workloads/{id}/lease/renew`, `workloads.lease.renew` (bundle `0.34.0`): the lease
+/// ends `ttl_ms` from now. A workload without a live lease (none taken, ended, or stopped) is
+/// `lease.expired`, recorded as refused.
+pub(super) async fn workload_lease_renew(
+    State(app): State<Arc<App>>,
+    Extension(identity): Extension<Identity>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    RawQuery(raw_query): RawQuery,
+    body: Body,
+) -> Response {
+    let (admitted, input) = match admit_input::<LeaseRenewInput>(
+        &app,
+        &identity,
+        &headers,
+        "workloads.lease.renew",
+        "POST",
+        &id,
+        raw_query.as_deref(),
+        body,
+        |input| {
+            (substrate_wire::MIN_LEASE_TTL_MS..=substrate_wire::MAX_LEASE_TTL_MS)
+                .contains(&input.ttl_ms)
+                .then_some(())
+                .ok_or("ttl_ms")
+        },
+        |app, row| {
+            (!lease_is_live(&row.workload, app.authority.now()))
+                .then_some(substrate_wire::LEASE_EXPIRED)
+        },
+    )
+    .await
+    {
+        Ok(admitted) => admitted,
+        Err(response) => return response,
+    };
+    let mut workload = admitted.row.workload.clone();
+    workload.lease_expires_at = lease_end(app.authority.now(), input.ttl_ms);
+    finish(&app, &admitted, workload, None, None, &[]).await
 }
 
 /// `DELETE /v1/workloads/{id}`, `workloads.delete` (decision 5, W8): allowed at rest with no
@@ -1121,12 +1417,28 @@ impl App {
         }
     }
 
+    #[allow(clippy::too_many_lines)] // One observation per arm, each with what it writes.
     async fn supervise_one(&self, scope: &Scope, row: WorkloadRow) {
         let mut workload = row.workload.clone();
         let state = state_of(&workload);
         let now = self.authority.now();
         let at = now.to_rfc3339();
+        if workload.desired == WorkloadDesired::Running
+            && workload.lease_expires_at.is_some_and(|ends| ends <= now)
+        {
+            self.expire_lease(scope, row, now).await;
+            return;
+        }
         let mut written = Vec::new();
+        // The run counter after a restart by policy this round saw: the driver's runs since the
+        // record's are each one restart, which no operation caused.
+        let mut ran_to = None;
+        let mut catch_up = |workload: &mut Workload, run: u64| {
+            if run > row.run {
+                workload.restarts += run - row.run;
+                ran_to = Some(run);
+            }
+        };
         if workload.desired == WorkloadDesired::Stopped {
             if self.driver.workload_cgroup_exists(&workload.id) {
                 let _ = run_maintenance_driver(self.driver.workload_clear(&workload.id)).await;
@@ -1145,7 +1457,26 @@ impl App {
             }
         } else {
             match self.driver.workload_observe(&workload.id) {
-                WorkloadObservation::Running { run, applied }
+                // A run the restart policy started: the back-off before it is recorded first
+                // when this round did not see it.
+                WorkloadObservation::Running {
+                    run,
+                    previous_end,
+                    applied,
+                } if run > row.run => {
+                    if let Some(end) = previous_end {
+                        workload.last_exit = Some(last_exit_of(&end, now));
+                        for transition in missed_restarts(state, row.run, run) {
+                            written.push(event(transition, &row.cause));
+                        }
+                    } else {
+                        written.push(event("workload.running", &row.cause));
+                    }
+                    catch_up(&mut workload, run);
+                    workload.observed = Some(observed(WorkloadState::Running, now));
+                    workload.applied = Some(applied);
+                }
+                WorkloadObservation::Running { run, applied, .. }
                     if run == row.run
                         && (state != Some(WorkloadState::Running)
                             || workload.applied.as_ref().map(|applied| applied.run)
@@ -1155,19 +1486,54 @@ impl App {
                     workload.applied = Some(applied);
                     written.push(event("workload.running", &row.cause));
                 }
-                WorkloadObservation::Ended { run, end }
-                    if run == row.run
-                        && matches!(
-                            state,
-                            Some(WorkloadState::Running | WorkloadState::Starting)
-                        ) =>
+                WorkloadObservation::Backoff { run, end, .. }
+                    if run > row.run
+                        || (run == row.run && state != Some(WorkloadState::Backoff)) =>
                 {
+                    for transition in missed_restarts(state, row.run, run) {
+                        written.push(event(transition, &row.cause));
+                    }
+                    catch_up(&mut workload, run);
+                    workload.observed = Some(observed(WorkloadState::Backoff, now));
+                    workload.last_exit = Some(last_exit_of(&end, now));
+                    written.push(event("workload.backoff", &row.cause));
+                }
+                WorkloadObservation::Ended { run, end }
+                    if run > row.run
+                        || (run == row.run
+                            && matches!(
+                                state,
+                                Some(
+                                    WorkloadState::Running
+                                        | WorkloadState::Starting
+                                        | WorkloadState::Backoff
+                                )
+                            )) =>
+                {
+                    for transition in missed_restarts(state, row.run, run) {
+                        written.push(event(transition, &row.cause));
+                    }
+                    catch_up(&mut workload, run);
                     workload.observed = Some(observed(WorkloadState::Exited, now));
                     workload.last_exit = Some(last_exit_of(&end, now));
                     written.push(event("workload.exited", &row.cause));
                 }
+                // The policy's last consecutive end: `failed`, no run follows until a start.
+                WorkloadObservation::Exhausted { run, end }
+                    if run > row.run
+                        || (run == row.run && state != Some(WorkloadState::Failed)) =>
+                {
+                    for transition in missed_restarts(state, row.run, run) {
+                        written.push(event(transition, &row.cause));
+                    }
+                    catch_up(&mut workload, run);
+                    workload.observed = Some(observed(WorkloadState::Failed, now));
+                    workload.last_exit = Some(last_exit_of(&end, now));
+                    written.push(event("workload.failed", &row.cause));
+                }
+                // A relaunch's spawn, or a policy restart's, was refused: nothing runs.
                 WorkloadObservation::Failed { run, code, .. }
-                    if run == row.run && state != Some(WorkloadState::Failed) =>
+                    if run >= row.run && state != Some(WorkloadState::Failed) =>
                 {
                     workload.observed = Some(observed(WorkloadState::Failed, now));
                     workload.last_exit = Some(WorkloadLastExit {
@@ -1192,8 +1558,109 @@ impl App {
         let _ = self
             .store_io(|| {
                 self.store
-                    .write_workload(scope, &workload, None, None, &written, &at)
+                    .write_workload(scope, &workload, None, ran_to, &written, &at)
             })
             .await;
     }
+
+    /// The daemon's stop of a workload whose lease ended (bundle `0.34.0`): a `workloads.stop`
+    /// row under [`WORKLOAD_SUPERVISOR_ACTOR`] is durable, and the record `stopping` with desired
+    /// `stopped`, before the driver acts; the row completes with the record `stopped`, cause
+    /// `lease-expired`, and `workload.lease-expired`. A stop the driver could not make leaves the
+    /// record `stopping`, which a later round ends once no cgroup of the workload is left.
+    async fn expire_lease(
+        &self,
+        scope: &Scope,
+        row: WorkloadRow,
+        now: chrono::DateTime<chrono::Utc>,
+    ) {
+        let id = row.workload.id.clone();
+        let Some(new) = expiry_operation(scope, &id, now) else {
+            return;
+        };
+        if !matches!(
+            self.store_io(|| self.store.reserve(&new)).await,
+            Ok(Reservation::Accepted)
+        ) {
+            return;
+        }
+        let op = new.operation.clone();
+        let at = now.to_rfc3339();
+        let mut workload = row.workload.clone();
+        workload.desired = WorkloadDesired::Stopped;
+        workload.observed = Some(observed(WorkloadState::Stopping, now));
+        if self
+            .store_io(|| {
+                self.store.write_workload(
+                    scope,
+                    &workload,
+                    None,
+                    None,
+                    &[event("workload.stopping", &op)],
+                    &at,
+                )
+            })
+            .await
+            .is_err()
+        {
+            return;
+        }
+        match run_maintenance_driver(self.driver.workload_stop(&id)).await {
+            Ok(end) => {
+                let ended = self.authority.now();
+                let end = end.unwrap_or_default();
+                workload.observed = Some(observed(WorkloadState::Stopped, ended));
+                workload.last_exit = Some(WorkloadLastExit {
+                    code: end.code,
+                    signal: end.signal,
+                    at: ended,
+                    cause: WorkloadExitCause::LeaseExpired,
+                });
+                let _ = self
+                    .store_io(|| {
+                        self.store.complete_workload(
+                            scope,
+                            &op,
+                            &ended.to_rfc3339(),
+                            StatusCode::OK.as_u16(),
+                            &workload,
+                            None,
+                            None,
+                            &[event("workload.lease-expired", &op)],
+                        )
+                    })
+                    .await;
+            }
+            Err(error) => {
+                tracing::warn!(workload = %id, code = error.code, "workload lease expiry stop");
+                let _ = finish_driver_error(self, scope, "", &op, Some(&id), &error).await;
+            }
+        }
+    }
+}
+
+/// The row the daemon reserves for the stop of a workload whose lease ended: its own actor, the
+/// kind of a stop, and the request hash of a stop's empty body.
+fn expiry_operation(
+    scope: &Scope,
+    id: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<NewOperation> {
+    let address = format!("/v1/workloads/{id}/stop");
+    let request_hash =
+        substrate_wire::canonical_request_hash_v2("POST", &address, &serde_json::json!({}), None)
+            .ok()?;
+    Some(NewOperation {
+        scope: scope.clone(),
+        operation: format!("op_supervisor_{}", ulid::Ulid::generate()),
+        operation_kind: "workloads.stop".to_owned(),
+        request_hash,
+        accepted_at: now.to_rfc3339(),
+        capability_snapshot: None,
+        actor: WORKLOAD_SUPERVISOR_ACTOR.to_owned(),
+        principal: None,
+        grant_ref: None,
+        platform_principal: None,
+        resource: Some(id.to_owned()),
+    })
 }

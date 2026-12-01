@@ -12,7 +12,7 @@ use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};
 use base64::Engine as _;
 use serde_json::{Value, json};
-use substrate_host::WorkloadRunEnd;
+use substrate_host::{WorkloadObservation, WorkloadRunEnd};
 use substrate_store::{Scope, Store, WorkloadRow};
 use substrate_wire::{
     IMAGE_ARCHIVE_UNSERVED, IMAGE_IN_USE, IMAGE_NOT_FOUND, MAX_WORKLOAD_LOG_READ_BYTES,
@@ -23,7 +23,7 @@ use substrate_wire::{
 };
 use tower::ServiceExt as _;
 
-use super::workload_driver::{WorkloadMemory, workload_app, workload_app_over};
+use super::workload_driver::{WorkloadMemory, workload_app, workload_app_ahead, workload_app_over};
 use crate::app::{App, Identity, router};
 
 const DEPLOYMENT: &str = "dep_workloads";
@@ -708,13 +708,24 @@ async fn a_deploy_without_the_fact_is_unserved_and_a_bad_shape_is_schema_invalid
     let answer = deploy(&app, SUBJECT, &operation, spec("web")).await;
     assert_workload_refusal(&answer, WORKLOAD_UNSERVED, "workload");
     assert_eq!(recorded(&app, SUBJECT, &operation), OperationState::Refused);
-    let mut timeout = spec("web");
-    timeout["limits"]["timeout_ms"] = json!(1_000);
+    // Bundle 0.34.0 serves both members: a well-formed policy or lease is unserved here.
     let mut policy = spec("web");
     policy["restart"] = json!("on-failure");
     let mut lease = spec("web");
-    lease["lease_ttl"] = json!(60);
-    for shape in [timeout, policy, lease] {
+    lease["lease_ttl"] = json!(1_000);
+    for served in [policy, lease] {
+        let operation = operation_id();
+        let answer = deploy(&app, SUBJECT, &operation, served).await;
+        assert_workload_refusal(&answer, WORKLOAD_UNSERVED, "workload");
+        assert_eq!(recorded(&app, SUBJECT, &operation), OperationState::Refused);
+    }
+    let mut timeout = spec("web");
+    timeout["limits"]["timeout_ms"] = json!(1_000);
+    let mut short_lease = spec("web");
+    short_lease["lease_ttl"] = json!(999);
+    let mut unknown_policy = spec("web");
+    unknown_policy["restart"] = json!("sometimes");
+    for shape in [timeout, short_lease, unknown_policy] {
         let answer = deploy(&app, SUBJECT, &operation_id(), shape).await;
         assert_eq!(answer.0, StatusCode::UNPROCESSABLE_ENTITY, "{}", answer.1);
         assert_eq!(
@@ -879,4 +890,480 @@ async fn a_refused_relaunch_names_its_code_in_the_failed_event() {
         .expect("a workload.failed event");
     assert_eq!(failed["observation"]["refusal"], IMAGE_ARCHIVE_UNSERVED);
     assert_eq!(failed["observation"]["state"], "failed");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Restart by policy, the restart route and the lease (bundle 0.34.0)
+// ---------------------------------------------------------------------------------------------
+
+/// The story's spec, named `name`, under the restart policy `restart`.
+fn spec_under(name: &str, restart: &str) -> Value {
+    let mut spec = spec(name);
+    spec["restart"] = json!(restart);
+    spec
+}
+
+/// A deploy of `spec` that runs, and its id and its deploy's operation.
+async fn deployed_as(app: &Arc<App>, spec: Value) -> (String, String) {
+    let operation = operation_id();
+    let answer = deploy(app, SUBJECT, &operation, spec).await;
+    assert_eq!(answer.0, StatusCode::CREATED, "{}", answer.1);
+    let id = answer.1["result"]["id"]
+        .as_str()
+        .expect("a workload id")
+        .to_owned();
+    (id, operation)
+}
+
+fn ledger_rows(store: &Store, subject: &str) -> u64 {
+    store
+        .ledger_rows(&scope(subject))
+        .expect("the ledger count")
+}
+
+fn failed_end() -> WorkloadRunEnd {
+    WorkloadRunEnd {
+        code: Some(3),
+        signal: None,
+        limit: false,
+    }
+}
+
+/// The driver ends run `run` of `id` with `end` and backs off; one round records it.
+async fn backed_off(app: &App, memory: &WorkloadMemory, id: &str, run: u64, end: WorkloadRunEnd) {
+    memory.observations.lock().insert(
+        id.to_owned(),
+        WorkloadObservation::Backoff {
+            run,
+            end,
+            delay_ms: substrate_wire::WORKLOAD_BACKOFF_BASE_MS,
+        },
+    );
+    app.supervise_workloads().await;
+}
+
+/// The driver runs run `run` of `id` after a back-off of the failed end of the run before it;
+/// one round records it.
+async fn restarted(app: &App, memory: &WorkloadMemory, id: &str, run: u64) {
+    memory.observations.lock().insert(
+        id.to_owned(),
+        WorkloadObservation::Running {
+            run,
+            previous_end: Some(failed_end()),
+            applied: substrate_wire::WorkloadApplied {
+                image: substrate_wire::ImageRef { digest: digest() },
+                run,
+                cgroup: format!("substrate-{id}-{run}"),
+                network: substrate_wire::AppliedNetwork::None,
+                capability_snapshot: format!("sha256:{}", "7".repeat(64)),
+            },
+        },
+    );
+    app.supervise_workloads().await;
+}
+
+/// Ten restarts by policy of an `on-failure` workload: each a failed end, a back-off and a run.
+async fn ten_policy_restarts(app: &App, memory: &WorkloadMemory, id: &str) {
+    for run in 1..=10 {
+        backed_off(app, memory, id, run, failed_end()).await;
+        restarted(app, memory, id, run + 1).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_limit_end_under_on_failure_reads_backoff_with_cause_limit() {
+    let (_directory, app, memory, store) = workload_app(DEPLOYMENT, |_| {});
+    upload(&app, SUBJECT).await;
+    let (id, _) = deployed_as(&app, spec_under("bounded", "on-failure")).await;
+    let at_limit = WorkloadRunEnd {
+        code: Some(0),
+        signal: None,
+        limit: true,
+    };
+    backed_off(&app, &memory, &id, 1, at_limit).await;
+    let read = get(&app, SUBJECT, &id).await;
+    assert_eq!(
+        read.1["result"]["observed"]["state"], "backoff",
+        "{}",
+        read.1
+    );
+    assert_eq!(
+        read.1["result"]["last_exit"]["cause"], "limit",
+        "{}",
+        read.1
+    );
+    assert_eq!(read.1["result"]["last_exit"]["code"], 0, "{}", read.1);
+    assert_eq!(read.1["result"]["desired"], "running");
+    assert_eq!(
+        transitions_of(&store, SUBJECT, &id)
+            .last()
+            .map(String::as_str),
+        Some("workload.backoff")
+    );
+}
+
+/// A run the policy started and that ended before any round saw it running still ran: the round
+/// that reads its back-off writes `workload.running` before it, so the event log holds a second
+/// run after the first back-off (story § 1 item 3; the delegated case saw a run of `cat /absent`
+/// end in about 0.2 s, shorter than a round).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_no_round_saw_running_still_writes_workload_running() {
+    let (_directory, app, memory, store) = workload_app(DEPLOYMENT, |_| {});
+    upload(&app, SUBJECT).await;
+    let (id, _) = deployed_as(&app, spec_under("crashing", "on-failure")).await;
+    backed_off(&app, &memory, &id, 1, failed_end()).await;
+    backed_off(&app, &memory, &id, 2, failed_end()).await;
+    assert_eq!(
+        transitions_of(&store, SUBJECT, &id),
+        [
+            "workload.deployed",
+            "workload.running",
+            "workload.backoff",
+            "workload.running",
+            "workload.backoff"
+        ]
+    );
+    let read = get(&app, SUBJECT, &id).await;
+    assert_eq!(read.1["result"]["restarts"], 1, "{}", read.1);
+    assert_eq!(
+        read.1["result"]["observed"]["state"], "backoff",
+        "{}",
+        read.1
+    );
+}
+
+/// A round that missed both the back-off of run 1 and run 2 running, and reads run 2's back-off,
+/// writes all three in order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_round_that_missed_a_backoff_and_a_run_writes_both_before_the_next_backoff() {
+    let (_directory, app, memory, store) = workload_app(DEPLOYMENT, |_| {});
+    upload(&app, SUBJECT).await;
+    let (id, _) = deployed_as(&app, spec_under("crashing", "on-failure")).await;
+    backed_off(&app, &memory, &id, 2, failed_end()).await;
+    assert_eq!(
+        transitions_of(&store, SUBJECT, &id),
+        [
+            "workload.deployed",
+            "workload.running",
+            "workload.backoff",
+            "workload.running",
+            "workload.backoff"
+        ]
+    );
+    let read = get(&app, SUBJECT, &id).await;
+    assert_eq!(read.1["result"]["restarts"], 1, "{}", read.1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_100th_consecutive_end_emits_workload_failed() {
+    let (_directory, app, memory, store) = workload_app(DEPLOYMENT, |_| {});
+    upload(&app, SUBJECT).await;
+    let (id, _) = deployed_as(&app, spec_under("looping", "always")).await;
+    for run in 1..100 {
+        backed_off(&app, &memory, &id, run, failed_end()).await;
+        restarted(&app, &memory, &id, run + 1).await;
+    }
+    memory.observations.lock().insert(
+        id.clone(),
+        WorkloadObservation::Exhausted {
+            run: 100,
+            end: failed_end(),
+        },
+    );
+    app.supervise_workloads().await;
+    app.supervise_workloads().await;
+    let read = get(&app, SUBJECT, &id).await;
+    assert_eq!(
+        read.1["result"]["observed"]["state"], "failed",
+        "{}",
+        read.1
+    );
+    assert_eq!(read.1["result"]["restarts"], 99, "{}", read.1);
+    assert_eq!(read.1["result"]["last_exit"]["cause"], "exit", "{}", read.1);
+    let failed = events(&store, SUBJECT)
+        .into_iter()
+        .filter(|event| {
+            event["resource"] == id.as_str() && event["transition"] == "workload.failed"
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(failed.len(), 1, "{failed:#?}");
+    assert_eq!(failed[0]["observation"]["refusal"], Value::Null);
+    assert_eq!(failed[0]["observation"]["restarts"], 99);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_crash_loop_writes_no_ledger_row() {
+    let (_directory, app, memory, store) = workload_app(DEPLOYMENT, |_| {});
+    upload(&app, SUBJECT).await;
+    let (id, _) = deployed_as(&app, spec_under("crashing", "on-failure")).await;
+    let after_deploy = ledger_rows(&store, SUBJECT);
+    ten_policy_restarts(&app, &memory, &id).await;
+    assert_eq!(ledger_rows(&store, SUBJECT), after_deploy);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restarts_counts_each_policy_restart() {
+    let (_directory, app, memory, _store) = workload_app(DEPLOYMENT, |_| {});
+    upload(&app, SUBJECT).await;
+    let (id, _) = deployed_as(&app, spec_under("crashing", "on-failure")).await;
+    ten_policy_restarts(&app, &memory, &id).await;
+    let read = get(&app, SUBJECT, &id).await;
+    assert_eq!(read.1["result"]["restarts"], 10, "{}", read.1);
+    assert_eq!(read.1["result"]["observed"]["state"], "running");
+    assert_eq!(read.1["result"]["applied"]["run"], 11);
+}
+
+/// A round that misses the back-off still records it before the run that followed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_seen_without_its_backoff_records_both() {
+    let (_directory, app, memory, store) = workload_app(DEPLOYMENT, |_| {});
+    upload(&app, SUBJECT).await;
+    let (id, _) = deployed_as(&app, spec_under("quick", "always")).await;
+    restarted(&app, &memory, &id, 2).await;
+    let read = get(&app, SUBJECT, &id).await;
+    assert_eq!(read.1["result"]["restarts"], 1, "{}", read.1);
+    assert_eq!(read.1["result"]["last_exit"]["code"], 3, "{}", read.1);
+    let transitions = transitions_of(&store, SUBJECT, &id);
+    assert_eq!(
+        transitions[transitions.len() - 2..],
+        ["workload.backoff", "workload.running"]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_policy_restart_event_names_the_deploy_as_its_cause() {
+    let (_directory, app, memory, store) = workload_app(DEPLOYMENT, |_| {});
+    upload(&app, SUBJECT).await;
+    let (id, deployed_by) = deployed_as(&app, spec_under("crashing", "on-failure")).await;
+    backed_off(&app, &memory, &id, 1, failed_end()).await;
+    restarted(&app, &memory, &id, 2).await;
+    let of_it = events(&store, SUBJECT)
+        .into_iter()
+        .filter(|event| event["resource"] == id.as_str())
+        .collect::<Vec<_>>();
+    let policy = of_it
+        .iter()
+        .skip_while(|event| event["transition"] != "workload.backoff")
+        .collect::<Vec<_>>();
+    assert_eq!(
+        policy
+            .iter()
+            .map(|event| event["transition"].clone())
+            .collect::<Vec<_>>(),
+        [json!("workload.backoff"), json!("workload.running")]
+    );
+    for event in policy {
+        assert_eq!(
+            event["cause"],
+            json!({"kind": "operation", "operation": deployed_by}),
+            "{event}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restart_writes_one_ledger_row() {
+    let (_directory, app, memory, store) = workload_app(DEPLOYMENT, |_| {});
+    upload(&app, SUBJECT).await;
+    let (id, _) = deployed_as(&app, spec("served")).await;
+    let before = ledger_rows(&store, SUBJECT);
+    let restarted = act(&app, SUBJECT, &id, "restart").await;
+    assert_eq!(restarted.0, StatusCode::OK, "{}", restarted.1);
+    assert_eq!(restarted.1["result"]["observed"]["state"], "running");
+    assert_eq!(restarted.1["result"]["desired"], "running");
+    assert_eq!(restarted.1["result"]["restarts"], 1);
+    assert_eq!(restarted.1["result"]["applied"]["run"], 2);
+    assert_eq!(ledger_rows(&store, SUBJECT), before + 1);
+    let calls = memory.calls();
+    assert_eq!(
+        calls[calls.len() - 2..],
+        [format!("stop {id}"), format!("start {id} 2")]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restart_whose_stop_fails_does_not_start() {
+    let (_directory, app, memory, _store) = workload_app(DEPLOYMENT, |_| {});
+    upload(&app, SUBJECT).await;
+    let (id, _) = deployed_as(&app, spec("stubborn")).await;
+    memory.failing_stop.store(true, Ordering::SeqCst);
+    let operation = operation_id();
+    let answer = mutate(
+        &app,
+        SUBJECT,
+        "POST",
+        &format!("/v1/workloads/{id}/restart"),
+        &operation,
+        json!({}),
+    )
+    .await;
+    assert!(!answer.0.is_success(), "{}", answer.1);
+    let calls = memory.calls();
+    assert_eq!(calls.last(), Some(&format!("stop {id}")), "{calls:?}");
+    assert!(!calls.contains(&format!("start {id} 2")), "{calls:?}");
+    let read = get(&app, SUBJECT, &id).await;
+    assert_eq!(read.1["result"]["restarts"], 0, "{}", read.1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restart_of_an_absent_workload_is_not_found() {
+    let (_directory, app, memory, _store) = workload_app(DEPLOYMENT, |_| {});
+    let operation = operation_id();
+    let answer = act_as(&app, SUBJECT, "wl_absent", "restart", &operation).await;
+    assert_workload_refusal(&answer, WORKLOAD_NOT_FOUND, "workload");
+    assert_eq!(recorded(&app, SUBJECT, &operation), OperationState::Refused);
+    upload(&app, SUBJECT).await;
+    let id = deployed(&app, "mine").await;
+    let answer = act_as(&app, OTHER, &id, "restart", &operation_id()).await;
+    assert_workload_refusal(&answer, WORKLOAD_NOT_FOUND, "workload");
+    assert!(!memory.calls().contains(&format!("stop {id}")));
+}
+
+async fn act_as(
+    app: &Arc<App>,
+    subject: &str,
+    id: &str,
+    action: &str,
+    operation: &str,
+) -> (StatusCode, Value) {
+    mutate(
+        app,
+        subject,
+        "POST",
+        &format!("/v1/workloads/{id}/{action}"),
+        operation,
+        json!({}),
+    )
+    .await
+}
+
+async fn renew(
+    app: &Arc<App>,
+    subject: &str,
+    id: &str,
+    operation: &str,
+    ttl_ms: u64,
+) -> (StatusCode, Value) {
+    mutate(
+        app,
+        subject,
+        "POST",
+        &format!("/v1/workloads/{id}/lease/renew"),
+        operation,
+        json!({"ttl_ms": ttl_ms}),
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_renewal_of_an_absent_workload_is_not_found() {
+    let (_directory, app, _memory, _store) = workload_app(DEPLOYMENT, |_| {});
+    let operation = operation_id();
+    let answer = renew(&app, SUBJECT, "wl_absent", &operation, 1_000).await;
+    assert_workload_refusal(&answer, WORKLOAD_NOT_FOUND, "workload");
+    assert_eq!(recorded(&app, SUBJECT, &operation), OperationState::Refused);
+    upload(&app, SUBJECT).await;
+    let mut leased = spec("mine");
+    leased["lease_ttl"] = json!(60_000);
+    let (id, _) = deployed_as(&app, leased).await;
+    let answer = renew(&app, OTHER, &id, &operation_id(), 1_000).await;
+    assert_workload_refusal(&answer, WORKLOAD_NOT_FOUND, "workload");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_renewal_moves_the_expiry_and_an_expired_lease_is_not_renewed() {
+    let (_directory, app, _memory, _store, clock) = workload_app_ahead(DEPLOYMENT);
+    upload(&app, SUBJECT).await;
+    let mut leased = spec("leased");
+    leased["lease_ttl"] = json!(2_000);
+    let (id, _) = deployed_as(&app, leased).await;
+    let deployed_until = get(&app, SUBJECT, &id).await.1["result"]["lease_expires_at"].clone();
+    assert!(deployed_until.is_string(), "{deployed_until}");
+    *clock.ahead.lock() = chrono::Duration::milliseconds(1_000);
+    let renewed = renew(&app, SUBJECT, &id, &operation_id(), 2_000).await;
+    assert_eq!(renewed.0, StatusCode::OK, "{}", renewed.1);
+    assert!(
+        renewed.1["result"]["lease_expires_at"].as_str() > deployed_until.as_str(),
+        "{}",
+        renewed.1
+    );
+    *clock.ahead.lock() = chrono::Duration::milliseconds(2_500);
+    app.supervise_workloads().await;
+    assert_eq!(
+        get(&app, SUBJECT, &id).await.1["result"]["observed"]["state"],
+        "running"
+    );
+    *clock.ahead.lock() = chrono::Duration::milliseconds(3_100);
+    app.supervise_workloads().await;
+    let read = get(&app, SUBJECT, &id).await;
+    assert_eq!(
+        read.1["result"]["observed"]["state"], "stopped",
+        "{}",
+        read.1
+    );
+    let late = renew(&app, SUBJECT, &id, &operation_id(), 2_000).await;
+    assert_eq!(
+        late.1["error"]["code"],
+        substrate_wire::LEASE_EXPIRED,
+        "{}",
+        late.1
+    );
+    assert_eq!(late.0, StatusCode::CONFLICT);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lease_expiry_is_an_operation_of_the_daemon() {
+    let (_directory, app, memory, store, clock) = workload_app_ahead(DEPLOYMENT);
+    upload(&app, SUBJECT).await;
+    let mut leased = spec("leased");
+    leased["lease_ttl"] = json!(1_000);
+    let (id, deployed_by) = deployed_as(&app, leased).await;
+    let rows_before = ledger_rows(&store, SUBJECT);
+    // At the driver's stop, the expiry is already a row of the ledger under the daemon's actor.
+    let seen = Arc::new(parking_lot::Mutex::new(None));
+    let (hook_store, hook_seen) = (Arc::clone(&store), Arc::clone(&seen));
+    *memory.on_stop.lock() = Some(Arc::new(move |_: &str| {
+        *hook_seen.lock() = Some(hook_store.ledger_rows(&scope(SUBJECT)).expect("count"));
+    }));
+    *clock.ahead.lock() = chrono::Duration::milliseconds(1_001);
+    app.supervise_workloads().await;
+    assert_eq!(
+        *seen.lock(),
+        Some(rows_before + 1),
+        "the row before the stop"
+    );
+    assert_eq!(ledger_rows(&store, SUBJECT), rows_before + 1);
+    let read = get(&app, SUBJECT, &id).await;
+    assert_eq!(
+        read.1["result"]["observed"]["state"], "stopped",
+        "{}",
+        read.1
+    );
+    assert_eq!(read.1["result"]["desired"], "stopped");
+    assert_eq!(read.1["result"]["last_exit"]["cause"], "lease-expired");
+    let of_it = events(&store, SUBJECT)
+        .into_iter()
+        .filter(|event| event["resource"] == id.as_str())
+        .collect::<Vec<_>>();
+    let expired = of_it
+        .iter()
+        .find(|event| event["transition"] == "workload.lease-expired")
+        .unwrap_or_else(|| panic!("no workload.lease-expired: {of_it:#?}"));
+    let operation = expired["cause"]["operation"]
+        .as_str()
+        .expect("an operation cause")
+        .to_owned();
+    assert_ne!(operation, deployed_by);
+    let row = app
+        .store
+        .operation(&scope(SUBJECT), &operation)
+        .expect("row lookup")
+        .expect("the expiry's row");
+    assert_eq!(row.actor, crate::app::workloads::WORKLOAD_SUPERVISOR_ACTOR);
+    assert_eq!(row.state, OperationState::Terminal);
+    assert_eq!(row.operation_kind, "workloads.stop");
+    assert!(memory.calls().contains(&format!("stop {id}")));
+    // The record stays (W8), and a second round stops nothing again.
+    app.supervise_workloads().await;
+    assert_eq!(ledger_rows(&store, SUBJECT), rows_before + 1);
 }

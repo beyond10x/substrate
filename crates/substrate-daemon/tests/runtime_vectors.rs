@@ -56,9 +56,9 @@ const DAEMON: &str = env!("CARGO_BIN_EXE_substrate-daemon");
 const CGROUP_EXEC: &str = env!("CARGO_BIN_EXE_substrate-cgroup-exec");
 const DAEMON_OVERRIDE_VARIABLE: &str = "SUBSTRATE_VECTORS_DAEMON";
 /// Pinned independently of the daemon implementation: the clean-room client verifies what ships.
-const ADVERTISED_CONTRACT: &str = "substrate-wire/0.33.0";
+const ADVERTISED_CONTRACT: &str = "substrate-wire/0.34.0";
 const ADVERTISED_CONTRACT_SHA256: &str =
-    "47ee3d642620e5b43630f38dbf7f5f30990872250cf4dedbdfced422901a5ac7";
+    "5f3f207a1c1702a59031cd999b52aa52d4ba4a3ca1aca298df915a65acf36dcc";
 
 fn daemon_binary() -> PathBuf {
     std::env::var_os(DAEMON_OVERRIDE_VARIABLE).map_or_else(|| PathBuf::from(DAEMON), PathBuf::from)
@@ -2794,6 +2794,22 @@ async fn check_promoted_route_inventory(
             "request.schema-invalid",
         ),
         (
+            "workloads.restart",
+            "POST",
+            "/v1/workloads/wl_missing/restart".to_owned(),
+            Some(invalid_body),
+            422,
+            "request.schema-invalid",
+        ),
+        (
+            "workloads.lease.renew",
+            "POST",
+            "/v1/workloads/wl_missing/lease/renew".to_owned(),
+            Some(invalid_body),
+            422,
+            "request.schema-invalid",
+        ),
+        (
             "exec.get",
             "GET",
             "/v1/execs/ex_missing?unexpected=1".to_owned(),
@@ -3113,7 +3129,7 @@ async fn check_promoted_route_inventory(
     let expected: BTreeSet<String> = {
         let registry = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../..")
-            .join("contracts/substrate-wire/0.33.0/operations.json");
+            .join("contracts/substrate-wire/0.34.0/operations.json");
         let document: Value = serde_json::from_slice(
             &std::fs::read(&registry).expect("promoted operation registry bytes"),
         )
@@ -11057,20 +11073,32 @@ async fn check_workloads_unserved(daemon: &Daemon, machine: &Value) -> usize {
     passed += 1;
     let mut timeout = spec.clone();
     timeout["limits"]["timeout_ms"] = json!(1_000);
+    let answered = workload_mutation(
+        daemon,
+        "POST",
+        "/v1/workloads",
+        "01JWORKLOAD-SHAPE-TIMEOUT",
+        &timeout,
+    )
+    .await;
+    expect_error(&answered, 422, "request.schema-invalid");
+    passed += 1;
+    // Bundle 0.34.0 serves a restart policy and a lease: a deploy naming either is well formed,
+    // so it is unserved here, where 0.33.0 answered 422.
     let mut restart = spec.clone();
     restart["restart"] = json!("on-failure");
     let mut lease = spec;
-    lease["lease_ttl"] = json!("60s");
-    for (tag, input) in [("TIMEOUT", timeout), ("RESTART", restart), ("LEASE", lease)] {
+    lease["lease_ttl"] = json!(1_000);
+    for (tag, input) in [("RESTART", restart), ("LEASE", lease)] {
         let answered = workload_mutation(
             daemon,
             "POST",
             "/v1/workloads",
-            &format!("01JWORKLOAD-SHAPE-{tag}"),
+            &format!("01JWORKLOAD-SERVED-{tag}"),
             &input,
         )
         .await;
-        expect_error(&answered, 422, "request.schema-invalid");
+        expect_error_at(&answered, 501, "workload.unserved", "workload");
         passed += 1;
     }
     passed
@@ -11690,12 +11718,512 @@ async fn runtime_clean_room_supervises_workloads() {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Workloads: restart by policy, the restart route and the lease (bundle 0.34.0)
+// ---------------------------------------------------------------------------------------------
+
+/// The delegated cases of restart by policy, the restart route and the lease, each printing its
+/// own line, in the order they run.
+const WORKLOAD_POLICY_DELEGATED_NAMES: [&str; 18] = [
+    "runtime workloads on-failure restarts",
+    "runtime workloads on-failure last exit",
+    "runtime workloads backoff event",
+    "runtime workloads on-failure exit 0 ends",
+    "runtime workloads on-failure stop",
+    "runtime workloads always restarts after exit 0",
+    "runtime workloads always stop",
+    "runtime workloads restart route",
+    "runtime workloads restart route counts",
+    "runtime workloads lease expires",
+    "runtime workloads lease cause",
+    "runtime workloads lease event",
+    "runtime workloads lease leaves no cgroup",
+    "runtime workloads lease keeps the record",
+    "runtime workloads lease renewed",
+    "runtime workloads on-failure exit 0 not restarted",
+    "runtime workloads on-failure stop is not a failure",
+    "runtime workloads always stays stopped",
+];
+
+/// The delegated policy cases that ran, each printed as it ran.
+struct PolicyCases(usize);
+
+impl PolicyCases {
+    fn executed(&mut self, case: &str) {
+        let name = format!("runtime workloads {case}");
+        assert_eq!(
+            WORKLOAD_POLICY_DELEGATED_NAMES.get(self.0),
+            Some(&name.as_str()),
+            "the cases run in the order WORKLOAD_POLICY_DELEGATED_NAMES lists them"
+        );
+        println!("{name}: executed");
+        self.0 += 1;
+    }
+}
+
+/// The deadline of a poll for the first restart after a back-off of 1,000 ms.
+const FIRST_RESTART_DEADLINE: Duration = Duration::from_secs(4);
+
+/// The story's spec under `restart`, with `lease_ttl` when one is named.
+fn policy_spec(
+    name: &str,
+    digest: &str,
+    argv: &[&str],
+    restart: &str,
+    lease_ttl: Option<u64>,
+) -> Value {
+    let mut spec = workload_spec(name, digest, argv);
+    spec["restart"] = json!(restart);
+    if let Some(lease_ttl) = lease_ttl {
+        spec["lease_ttl"] = json!(lease_ttl);
+    }
+    spec
+}
+
+/// Polls `id` every 100 ms until `holds` is true of its record; a missed deadline fails the case.
+async fn await_record(
+    daemon: &Daemon,
+    id: &str,
+    deadline: Duration,
+    what: &str,
+    holds: impl Fn(&Value) -> bool,
+) -> Value {
+    let until = Instant::now() + deadline;
+    loop {
+        let (status, read) = read_workload(daemon, id).await;
+        assert_eq!(status, 200, "{read}");
+        if holds(&read["result"]) {
+            return read["result"].clone();
+        }
+        assert!(
+            Instant::now() < until,
+            "{id}: not {what} within {deadline:?}: {read}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// The answer of `vector` of the advertised bundle, compared with `answered` but for the
+/// request id and the operation each call mints.
+fn expect_vector_answer(answered: &(u16, Value), vector: &str) {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../contracts")
+        .join(ADVERTISED_CONTRACT)
+        .join("vectors/http")
+        .join(vector);
+    let vector: Value = serde_json::from_slice(
+        &std::fs::read(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display())),
+    )
+    .expect("a vector");
+    let response = &vector["expected"]["response"];
+    assert_eq!(
+        u64::from(answered.0),
+        response["status"].as_u64().expect("a status"),
+        "{}",
+        answered.1
+    );
+    for member in ["code", "class", "message", "address", "retriable"] {
+        assert_eq!(
+            answered.1["error"][member], response["body"]["error"][member],
+            "{member}: {}",
+            answered.1
+        );
+    }
+}
+
+/// The portable cases: the restart and the renewal of no workload are `workload.not-found`, each
+/// as its vector of the advertised bundle answers it, and recorded refused.
+async fn check_policy_routes_of_no_workload(daemon: &Daemon) -> usize {
+    let mut passed = 0;
+    for (operation, path, input, vector) in [
+        (
+            "01JWORKLOAD-RESTART-ABSENT",
+            "/v1/workloads/wl_absent/restart",
+            json!({}),
+            "workload-restart-of-no-workload-is-not-found.json",
+        ),
+        (
+            "01JWORKLOAD-RENEW-ABSENT",
+            "/v1/workloads/wl_absent/lease/renew",
+            json!({ "ttl_ms": 60_000 }),
+            "workload-lease-renew-of-no-workload-is-not-found.json",
+        ),
+    ] {
+        let answered = workload_mutation(daemon, "POST", path, operation, &input).await;
+        expect_error_at(&answered, 404, "workload.not-found", "workload");
+        expect_vector_answer(&answered, vector);
+        assert_eq!(
+            ledger_row(daemon, operation, "req_workload_policy_ledger").await["state"],
+            RECORDED_BY_THE_DAEMON
+        );
+        passed += 1;
+    }
+    passed
+}
+
+/// Whether `events` hold a second `workload.running` with a `workload.backoff` between it and
+/// the first.
+fn backed_off_and_ran_again(events: &[Value]) -> bool {
+    let transitions = transitions(events);
+    let Some(first) = transitions
+        .iter()
+        .position(|name| name == "workload.running")
+    else {
+        return false;
+    };
+    let Some(backoff) = transitions[first..]
+        .iter()
+        .position(|name| name == "workload.backoff")
+    else {
+        return false;
+    };
+    transitions[first + backoff..]
+        .iter()
+        .any(|name| name == "workload.running")
+}
+
+/// The delegated cases (ADR 0056 decisions 5 and 7, bundle `0.34.0`).
+#[allow(clippy::too_many_lines)] // One case after another, each against the same daemon.
+async fn check_workload_policies(
+    daemon: &Daemon,
+    root: &Path,
+    program: &[u8],
+    cases: &mut PolicyCases,
+) -> Vec<String> {
+    let archive = ImageTar::default()
+        .directory("bin")
+        .file("bin/probe", 0o755, program)
+        .gzip();
+    let digest = image_digest(&archive);
+    let (status, completed) = upload_image(daemon, &digest, &archive, "P").await;
+    assert_eq!(status, 200, "{completed}");
+    let spec = |name: &str, argv: &[&str], restart: &str, lease: Option<u64>| {
+        policy_spec(name, &digest, argv, restart, lease)
+    };
+    let mut live = Vec::new();
+
+    // On failure: an end with status 3 is restarted after the back-off.
+    let crashing_at = Instant::now();
+    let crashing = deploy_workload(
+        daemon,
+        "01JWORKLOAD-POLICY-CRASH",
+        &spec(
+            "crashing",
+            &["/bin/probe", "cat", "/absent"],
+            "on-failure",
+            None,
+        ),
+    )
+    .await;
+    let crashing = text(&crashing["id"]);
+    live.push(crashing.clone());
+    let restarted = await_record(
+        daemon,
+        &crashing,
+        FIRST_RESTART_DEADLINE,
+        "restarted",
+        |record| record["restarts"].as_u64() >= Some(1),
+    )
+    .await;
+    cases.executed("on-failure restarts");
+    assert_eq!(restarted["last_exit"]["code"], 3, "{restarted}");
+    assert_eq!(restarted["last_exit"]["cause"], "exit", "{restarted}");
+    cases.executed("on-failure last exit");
+    let until = crashing_at + FIRST_RESTART_DEADLINE;
+    loop {
+        let events = workload_events(daemon, &crashing).await;
+        if backed_off_and_ran_again(&events) {
+            break;
+        }
+        assert!(Instant::now() < until, "{crashing}: {events:#?}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    cases.executed("backoff event");
+
+    // On failure: status 0 ends the workload.
+    let finishing = deploy_workload(
+        daemon,
+        "01JWORKLOAD-POLICY-FINISH",
+        &spec(
+            "finishing",
+            &["/bin/probe", "sleep", "1"],
+            "on-failure",
+            None,
+        ),
+    )
+    .await;
+    let finishing = text(&finishing["id"]);
+    await_workload(daemon, &finishing, "exited", WORKLOAD_DEADLINE).await;
+    let finished_at = Instant::now();
+    cases.executed("on-failure exit 0 ends");
+
+    // On failure: the daemon's own stop is not a failure.
+    let serving = deploy_workload(
+        daemon,
+        "01JWORKLOAD-POLICY-SERVE",
+        &spec("serving", &["/bin/probe", "say", "up"], "on-failure", None),
+    )
+    .await;
+    let serving = text(&serving["id"]);
+    workload_verb(daemon, &serving, "stop", "01JWORKLOAD-POLICY-SERVE-STOP").await;
+    let served = await_workload(daemon, &serving, "stopped", WORKLOAD_DEADLINE).await;
+    let served_at = Instant::now();
+    assert_eq!(served["last_exit"]["cause"], "stop", "{served}");
+    cases.executed("on-failure stop");
+
+    // Always: status 0 is restarted; a stop holds it stopped.
+    let cycling = deploy_workload(
+        daemon,
+        "01JWORKLOAD-POLICY-CYCLE",
+        &spec("cycling", &["/bin/probe", "sleep", "1"], "always", None),
+    )
+    .await;
+    let cycling = text(&cycling["id"]);
+    await_record(daemon, &cycling, WORKLOAD_DEADLINE, "restarted", |record| {
+        record["restarts"].as_u64() >= Some(1)
+    })
+    .await;
+    cases.executed("always restarts after exit 0");
+    workload_verb(daemon, &cycling, "stop", "01JWORKLOAD-POLICY-CYCLE-STOP").await;
+    let cycled = await_workload(daemon, &cycling, "stopped", WORKLOAD_DEADLINE).await;
+    let cycled_at = Instant::now();
+    cases.executed("always stop");
+
+    // The restart route: stop then start under one operation.
+    let restartable = deploy_workload(
+        daemon,
+        "01JWORKLOAD-POLICY-ROUTE",
+        &spec(
+            "restartable",
+            &["/bin/probe", "say", "again"],
+            "never",
+            None,
+        ),
+    )
+    .await;
+    let restartable_id = text(&restartable["id"]);
+    live.push(restartable_id.clone());
+    let run = restartable["applied"]["run"]
+        .as_u64()
+        .expect("a run counter");
+    workload_verb(
+        daemon,
+        &restartable_id,
+        "restart",
+        "01JWORKLOAD-POLICY-ROUTE-RESTART",
+    )
+    .await;
+    let after = await_record(
+        daemon,
+        &restartable_id,
+        WORKLOAD_DEADLINE,
+        "running again",
+        |record| {
+            record["observed"]["state"] == "running"
+                && record["applied"]["run"].as_u64() == Some(run + 1)
+        },
+    )
+    .await;
+    cases.executed("restart route");
+    assert_eq!(
+        after["restarts"].as_u64(),
+        restartable["restarts"]
+            .as_u64()
+            .map(|restarts| restarts + 1),
+        "{after}"
+    );
+    cases.executed("restart route counts");
+
+    // The lease: not renewed, the workload is stopped by the daemon.
+    let leased = deploy_workload(
+        daemon,
+        "01JWORKLOAD-POLICY-LEASE",
+        &spec(
+            "leased",
+            &["/bin/probe", "say", "leased"],
+            "never",
+            Some(1_000),
+        ),
+    )
+    .await;
+    let leased_id = text(&leased["id"]);
+    let expired = await_workload(daemon, &leased_id, "stopped", WORKLOAD_DEADLINE).await;
+    cases.executed("lease expires");
+    assert_eq!(expired["last_exit"]["cause"], "lease-expired", "{expired}");
+    cases.executed("lease cause");
+    let events = workload_events(daemon, &leased_id).await;
+    assert!(
+        position(&events, "workload.lease-expired").is_some(),
+        "{events:#?}"
+    );
+    cases.executed("lease event");
+    let leased_cgroup = run_cgroup(root, &leased);
+    assert!(!leased_cgroup.exists(), "{}", leased_cgroup.display());
+    cases.executed("lease leaves no cgroup");
+    let (status, kept) = read_workload(daemon, &leased_id).await;
+    assert_eq!(status, 200, "{kept}");
+    assert_eq!(kept["result"]["id"], leased_id.as_str(), "{kept}");
+    cases.executed("lease keeps the record");
+
+    // The lease renewed before it expires keeps the workload running.
+    let renewed_at = Instant::now();
+    let renewed = deploy_workload(
+        daemon,
+        "01JWORKLOAD-POLICY-RENEWED",
+        &spec(
+            "renewed",
+            &["/bin/probe", "say", "renewed"],
+            "never",
+            Some(2_000),
+        ),
+    )
+    .await;
+    let renewed_id = text(&renewed["id"]);
+    live.push(renewed_id.clone());
+    tokio::time::sleep(
+        (renewed_at + Duration::from_secs(1)).saturating_duration_since(Instant::now()),
+    )
+    .await;
+    let (status, renewal) = workload_mutation(
+        daemon,
+        "POST",
+        &format!("/v1/workloads/{renewed_id}/lease/renew"),
+        "01JWORKLOAD-POLICY-RENEW",
+        &json!({ "ttl_ms": 2_000 }),
+    )
+    .await;
+    assert_eq!(status, 200, "{renewal}");
+    tokio::time::sleep(
+        (renewed_at + Duration::from_millis(2_500)).saturating_duration_since(Instant::now()),
+    )
+    .await;
+    let (status, still) = read_workload(daemon, &renewed_id).await;
+    assert_eq!(status, 200, "{still}");
+    assert_eq!(still["result"]["observed"]["state"], "running", "{still}");
+    cases.executed("lease renewed");
+
+    // Past the next back-off of each, nothing ended or stopped was started again.
+    for (since, after) in [
+        (finished_at, Duration::from_secs(3)),
+        (served_at, Duration::from_secs(3)),
+        (cycled_at, Duration::from_secs(4)),
+    ] {
+        tokio::time::sleep((since + after).saturating_duration_since(Instant::now())).await;
+    }
+    let (_, finished) = read_workload(daemon, &finishing).await;
+    assert_eq!(
+        finished["result"]["observed"]["state"], "exited",
+        "{finished}"
+    );
+    assert_eq!(finished["result"]["restarts"], 0, "{finished}");
+    cases.executed("on-failure exit 0 not restarted");
+    let (_, stopped) = read_workload(daemon, &serving).await;
+    assert_eq!(
+        stopped["result"]["observed"]["state"], "stopped",
+        "{stopped}"
+    );
+    assert_eq!(
+        stopped["result"]["restarts"], served["restarts"],
+        "{stopped}"
+    );
+    cases.executed("on-failure stop is not a failure");
+    let (_, still_stopped) = read_workload(daemon, &cycling).await;
+    assert_eq!(
+        still_stopped["result"]["observed"]["state"], "stopped",
+        "{still_stopped}"
+    );
+    assert_eq!(
+        still_stopped["result"]["restarts"], cycled["restarts"],
+        "{still_stopped}"
+    );
+    cases.executed("always stays stopped");
+    live
+}
+
+/// Restart by policy, the restart route and the lease (ADR 0056 decisions 5 and 7, bundle
+/// `0.34.0`) through the shipped daemon, started with `--image-store`. Portable:
+/// [`check_policy_routes_of_no_workload`]. Delegated: [`check_workload_policies`] on an image whose
+/// program `cc` links statically. Without `cc`, or where the open withheld the fact, each
+/// delegated case prints its `ABSENT` line and nothing is counted or reported passed (invariant
+/// 3). The function asserts its own elapsed time, because the delegated lane's `cargo test` kills
+/// nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn runtime_clean_room_restarts_workloads_by_policy() {
+    const PART: &str = "workload policies";
+    let began = Instant::now();
+    let delegated = DelegatedCgroup::acquire();
+    let temporary = clean_room("substrate-workload-policy-");
+    let stores = clean_room("substrate-workload-policy-store-");
+    let store = stores.path().join("images");
+    std::fs::create_dir(&store).expect("the store directory");
+    std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o700))
+        .expect("an owner-private store");
+    let program = if delegated.is_some() {
+        match image_program(stores.path()) {
+            Ok(program) => Some(program),
+            Err(cause) => {
+                for name in WORKLOAD_POLICY_DELEGATED_NAMES {
+                    println!("{name}: ABSENT ({cause})");
+                }
+                return;
+            }
+        }
+    } else {
+        None
+    };
+    let extra = vec!["--image-store".to_owned(), store.display().to_string()];
+    let root = delegated.as_ref().map(DelegatedCgroup::path);
+    let daemon =
+        Daemon::start_with_arguments(temporary.path(), root, &[], &[], &[], false, &[], &extra)
+            .await;
+    let (status, machine) = daemon
+        .call("GET", "/v1/machine", "req_workload_policy_machine", None)
+        .await;
+    assert_eq!(status, 200, "{machine}");
+    let passed = match (&program, root) {
+        (Some(program), Some(root)) => {
+            if machine["result"]["facts"]
+                .get("workload.supervised")
+                .is_none()
+            {
+                for name in WORKLOAD_POLICY_DELEGATED_NAMES {
+                    println!("{name}: ABSENT (the open withheld workload.supervised)");
+                }
+                daemon.close().await;
+                return;
+            }
+            let mut cases = PolicyCases(0);
+            let live = check_workload_policies(&daemon, root, program, &mut cases).await;
+            for (index, id) in live.iter().enumerate() {
+                workload_verb(
+                    &daemon,
+                    id,
+                    "stop",
+                    &format!("01JWORKLOAD-POLICY-STOP-LIVE-{index}"),
+                )
+                .await;
+                await_workload(&daemon, id, "stopped", WORKLOAD_DEADLINE).await;
+            }
+            cases.0
+        }
+        _ => check_policy_routes_of_no_workload(&daemon).await,
+    };
+    daemon.close().await;
+    WORKLOAD_POLICY_CASES.assert_passed(PART, passed, delegated.is_some());
+    let elapsed = began.elapsed();
+    println!("runtime workloads policy elapsed {}", elapsed.as_millis());
+    assert!(
+        elapsed < WORKLOAD_FUNCTION_BOUND,
+        "the workload policy cases ran {elapsed:?}, over {WORKLOAD_FUNCTION_BOUND:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
 // The lane
 // ---------------------------------------------------------------------------------------------
 
 /// The predecessor printed its case count; the port asserts it, so a case cannot vanish quietly.
-const PORTABLE_CASES: usize = 174;
-const DELEGATED_CASES: usize = 316;
+const PORTABLE_CASES: usize = 178;
+const DELEGATED_CASES: usize = 336;
 
 /// The cases one test function of a lane executes.
 ///
@@ -11709,8 +12237,8 @@ struct LaneCases {
 
 /// [`runtime_clean_room_drives_the_shipped_daemon_over_its_unix_socket`].
 const JOURNEY_CASES: LaneCases = LaneCases {
-    portable: 145,
-    delegated: 192,
+    portable: 147,
+    delegated: 194,
 };
 /// [`runtime_clean_room_serves_waited_execs_past_the_retained_bound`]. An exec runs only confined,
 /// so the portable lane has neither exec-retention case.
@@ -11756,12 +12284,20 @@ const IMAGE_CASES: LaneCases = LaneCases {
     portable: 5,
     delegated: 15,
 };
-/// [`runtime_clean_room_supervises_workloads`]: the absent fact, the unserved deploy, its ledger row
-/// and three deploys of a shape this slice does not serve on the portable lane, and on the
-/// delegated lane the 57 cases of [`WORKLOAD_DELEGATED_NAMES`] (ADR 0056, first slice).
+/// [`runtime_clean_room_supervises_workloads`]: the absent fact, the unserved deploy, its ledger
+/// row, a deploy with a timeout refused by its shape and a deploy with a restart policy and one
+/// with a lease each unserved on the portable lane, and on the delegated lane the 57 cases of
+/// [`WORKLOAD_DELEGATED_NAMES`] (ADR 0056, first slice).
 const WORKLOAD_CASES: LaneCases = LaneCases {
     portable: 6,
     delegated: 57,
+};
+/// [`runtime_clean_room_restarts_workloads_by_policy`]: the restart and the renewal of no workload
+/// on the portable lane, and on the delegated lane the 18 cases of
+/// [`WORKLOAD_POLICY_DELEGATED_NAMES`] (ADR 0056 decisions 5 and 7, bundle `0.34.0`).
+const WORKLOAD_POLICY_CASES: LaneCases = LaneCases {
+    portable: 2,
+    delegated: 18,
 };
 
 // The parts are the whole lane: this file does not compile when their counts and a lane's
@@ -11776,6 +12312,7 @@ const _: () = assert!(
         + LOCAL_ENDPOINT_CASES.portable
         + IMAGE_CASES.portable
         + WORKLOAD_CASES.portable
+        + WORKLOAD_POLICY_CASES.portable
         == PORTABLE_CASES,
     "the portable counts of the lane's test functions do not sum to PORTABLE_CASES"
 );
@@ -11789,6 +12326,7 @@ const _: () = assert!(
         + LOCAL_ENDPOINT_CASES.delegated
         + IMAGE_CASES.delegated
         + WORKLOAD_CASES.delegated
+        + WORKLOAD_POLICY_CASES.delegated
         == DELEGATED_CASES,
     "the delegated counts of the lane's test functions do not sum to DELEGATED_CASES"
 );
@@ -12014,9 +12552,10 @@ const NAMESPACE_DESTROY: Duration = Duration::from_mins(3);
 /// symbolic link and `.git` at the root are absent here, because no route of this lane makes one.
 /// Of design 37 it runs the one case that both executable-list facts are absent. Its route
 /// inventory probes every route of the advertised bundle, the seven workload routes of `0.33.0`
-/// included: the router serves them on every driver and answers the probe's shape before it reads
+/// and the restart and lease renewal of `0.34.0` included: the router serves them on every driver
+/// and answers the probe's shape before it reads
 /// `workload.supervised`, which this driver never publishes.
-const NAMESPACE_CASES: usize = 78;
+const NAMESPACE_CASES: usize = 80;
 
 /// The shipped daemon over the Kubernetes namespace driver, through its Unix socket: the same
 /// wire the other lanes assert, against a cluster. Unset, the lane is absent: nothing runs and

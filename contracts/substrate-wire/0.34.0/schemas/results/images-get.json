@@ -1,0 +1,6 @@
+{
+  "$id": "urn:b10x:substrate-wire:0.34.0:result:images-get",
+  "$ref": "../resource.json#/$defs/image",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "images-get operation result"
+}

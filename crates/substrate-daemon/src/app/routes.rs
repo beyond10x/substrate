@@ -32,8 +32,8 @@ use super::sessions::{
     pipe_session_lease_renew, pipe_session_retire, pipe_session_signal, pipe_session_start,
 };
 use super::workloads::{
-    workload_delete, workload_deploy, workload_get, workload_list, workload_logs, workload_start,
-    workload_stop,
+    workload_delete, workload_deploy, workload_get, workload_lease_renew, workload_list,
+    workload_logs, workload_restart, workload_start, workload_stop,
 };
 use super::workspaces::{
     workspace_adopt, workspace_create, workspace_destroy, workspace_file_delete,
@@ -110,15 +110,7 @@ fn router_for(app: Arc<App>, transport: SessionTransport) -> Router {
         .route("/v1/images/{digest}", get(image_get).delete(image_delete))
         .route("/v1/images/{digest}/chunks", post(image_chunk))
         .route("/v1/images/{digest}/complete", post(image_complete))
-        // ADR 0056: the workload family, under the `exec` scope of a hosted listener.
-        .route("/v1/workloads", get(workload_list).post(workload_deploy))
-        .route(
-            "/v1/workloads/{workload_id}",
-            get(workload_get).delete(workload_delete),
-        )
-        .route("/v1/workloads/{workload_id}/stop", post(workload_stop))
-        .route("/v1/workloads/{workload_id}/start", post(workload_start))
-        .route("/v1/workloads/{workload_id}/logs", get(workload_logs))
+        .merge(workload_routes())
         .route("/v1/execs", post(exec_start))
         .route("/v1/execs/{exec_id}", get(exec_get).delete(exec_retire))
         .route("/v1/execs/{exec_id}/output", get(exec_output_get))
@@ -161,6 +153,27 @@ fn router_for(app: Arc<App>, transport: SessionTransport) -> Router {
         router
     };
     router.with_state(app)
+}
+
+/// ADR 0056: the workload family, under the `exec` scope of a hosted listener.
+fn workload_routes() -> Router<Arc<App>> {
+    Router::new()
+        .route("/v1/workloads", get(workload_list).post(workload_deploy))
+        .route(
+            "/v1/workloads/{workload_id}",
+            get(workload_get).delete(workload_delete),
+        )
+        .route("/v1/workloads/{workload_id}/stop", post(workload_stop))
+        .route("/v1/workloads/{workload_id}/start", post(workload_start))
+        .route(
+            "/v1/workloads/{workload_id}/restart",
+            post(workload_restart),
+        )
+        .route(
+            "/v1/workloads/{workload_id}/lease/renew",
+            post(workload_lease_renew),
+        )
+        .route("/v1/workloads/{workload_id}/logs", get(workload_logs))
 }
 
 fn session_routes(transport: SessionTransport) -> Router<Arc<App>> {

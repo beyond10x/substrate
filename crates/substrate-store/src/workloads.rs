@@ -560,6 +560,7 @@ mod tests {
             labels: substrate_wire::Labels::new(),
             aperture: None,
             apertures: Vec::new(),
+            lease_ttl: None,
         };
         WorkloadRow {
             workload: substrate_wire::Workload {
@@ -581,6 +582,8 @@ mod tests {
                 last_exit: None,
                 applied: None,
                 created_at: Utc::now(),
+                lease_ttl: None,
+                lease_expires_at: None,
             },
             spec,
             cause: "op_deploy".to_owned(),

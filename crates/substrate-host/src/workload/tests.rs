@@ -9,7 +9,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use parking_lot::Mutex;
 use substrate_wire::{
-    AppliedNetwork, ImageRef, WORKLOAD_BACKOFF_BASE_MS, WORKLOAD_STOP_GRACE_MS, WorkloadApplied,
+    AppliedNetwork, ImageRef, MAX_WORKLOAD_CONSECUTIVE_RESTARTS, WORKLOAD_BACKOFF_BASE_MS,
+    WORKLOAD_BACKOFF_MAX_MS, WORKLOAD_STABLE_MS, WORKLOAD_STOP_GRACE_MS, WorkloadApplied,
     WorkloadLogStream,
 };
 use tokio::time::Instant;
@@ -37,16 +38,26 @@ struct FakeRun {
     leaves_on_term: bool,
     empty: Mutex<bool>,
     end: tokio::sync::watch::Sender<Option<WorkloadRunEnd>>,
+    /// The backend's cgroups and this run's name among them, which a removal takes out.
+    cgroup: Option<(Arc<Mutex<Vec<String>>>, String)>,
 }
 
 impl FakeRun {
     fn new(leaves_on_term: bool) -> Arc<Self> {
+        Self::in_cgroup(leaves_on_term, None)
+    }
+
+    fn in_cgroup(
+        leaves_on_term: bool,
+        cgroup: Option<(Arc<Mutex<Vec<String>>>, String)>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             started: Instant::now(),
             calls: Mutex::new(Vec::new()),
             leaves_on_term,
             empty: Mutex::new(false),
             end: tokio::sync::watch::channel(None).0,
+            cgroup,
         })
     }
 
@@ -59,12 +70,16 @@ impl FakeRun {
     }
 
     fn exit(&self, code: i32) {
-        *self.empty.lock() = true;
-        self.end.send_replace(Some(WorkloadRunEnd {
+        self.end_with(WorkloadRunEnd {
             code: Some(code),
             signal: None,
             limit: false,
-        }));
+        });
+    }
+
+    fn end_with(&self, end: WorkloadRunEnd) {
+        *self.empty.lock() = true;
+        self.end.send_replace(Some(end));
     }
 }
 
@@ -104,6 +119,9 @@ impl RunControl for FakeRun {
 
     fn remove(&self) -> Result<(), DriverError> {
         self.record(Call::Remove);
+        if let Some((cgroups, name)) = &self.cgroup {
+            cgroups.lock().retain(|cgroup| cgroup != name);
+        }
         Ok(())
     }
 
@@ -124,12 +142,25 @@ impl RunControl for FakeRun {
 #[derive(Default)]
 struct FakeBackend {
     /// The cgroups of the workload that exist.
-    cgroups: Mutex<Vec<String>>,
+    cgroups: Arc<Mutex<Vec<String>>>,
     /// How many removals fail before one succeeds; `u32::MAX` never succeeds.
     failing_removals: Mutex<u32>,
     clears: Mutex<Vec<Instant>>,
     spawns: Mutex<Vec<(u64, Instant)>>,
     runs: Mutex<Vec<Arc<FakeRun>>>,
+    /// How each run ends on its own, after how long: one entry per spawn, then `ends_after`.
+    scripted: Mutex<std::collections::VecDeque<(Duration, WorkloadRunEnd)>>,
+    /// How every run past the scripted ones ends on its own; `None` runs until stopped.
+    ends_after: Mutex<Option<(Duration, WorkloadRunEnd)>>,
+}
+
+/// An end with exit status `code`.
+fn status(code: i32) -> WorkloadRunEnd {
+    WorkloadRunEnd {
+        code: Some(code),
+        signal: None,
+        limit: false,
+    }
 }
 
 #[async_trait]
@@ -162,16 +193,28 @@ impl RunBackend for FakeBackend {
             "a run was spawned while a cgroup of its workload exists"
         );
         self.spawns.lock().push((run.run, Instant::now()));
-        let fake = FakeRun::new(true);
+        let name = format!("substrate-{}-{}", run.id, run.run);
+        let fake = FakeRun::in_cgroup(true, Some((Arc::clone(&self.cgroups), name.clone())));
         self.runs.lock().push(Arc::clone(&fake));
-        self.cgroups
-            .lock()
-            .push(format!("substrate-{}-{}", run.id, run.run));
+        self.cgroups.lock().push(name);
+        let scripted = self.scripted.lock().pop_front();
+        if let Some((after, end)) = scripted.or_else(|| self.ends_after.lock().clone()) {
+            let ending = Arc::clone(&fake);
+            tokio::spawn(async move {
+                tokio::time::sleep(after).await;
+                ending.end_with(end);
+            });
+        }
         Ok(fake)
     }
 }
 
 fn run(number: u64) -> WorkloadRun {
+    run_under(number, "never")
+}
+
+/// Run `number` of the story's spec under the restart policy `restart`.
+fn run_under(number: u64, restart: &str) -> WorkloadRun {
     WorkloadRun {
         id: "wl_1".to_owned(),
         run: number,
@@ -180,13 +223,51 @@ fn run(number: u64) -> WorkloadRun {
             "image": {"digest": format!("sha256:{}", "a".repeat(64))},
             "argv": ["/bin/probe", "say", "hello"],
             "env": {"GREETING": "hi"},
-            "restart": "never",
+            "restart": restart,
             "limits": {"processes": 16, "memory_bytes": 67_108_864, "cpu_millicores": 500},
             "labels": {}
         }))
         .expect("the story's spec"),
         capability_snapshot: format!("sha256:{}", "7".repeat(64)),
     }
+}
+
+/// A supervisor over a fresh backend, and the backend.
+fn supervised() -> (Arc<FakeBackend>, WorkloadSupervisor) {
+    let backend = Arc::new(FakeBackend::default());
+    let supervisor = WorkloadSupervisor::new(Arc::clone(&backend) as Arc<dyn RunBackend>);
+    (backend, supervisor)
+}
+
+/// The wait before each restart: from the end of one run to the spawn of the next, every run
+/// having lasted the time `durations` names for it (zero past its end).
+fn waits(backend: &FakeBackend, durations: &[Duration]) -> Vec<u64> {
+    let spawns = backend.spawns.lock().clone();
+    spawns
+        .windows(2)
+        .enumerate()
+        .map(|(index, pair)| {
+            let ran = durations.get(index).copied().unwrap_or_default();
+            let wait = (pair[1].1 - pair[0].1)
+                .checked_sub(ran)
+                .expect("the next run spawned after this one ended");
+            u64::try_from(wait.as_millis()).expect("a wait in ms")
+        })
+        .collect()
+}
+
+/// Ends the newest run with `end`, lets the supervisor see it, and answers its observation.
+async fn end_newest(
+    backend: &FakeBackend,
+    supervisor: &WorkloadSupervisor,
+    end: WorkloadRunEnd,
+) -> WorkloadObservation {
+    let newest = Arc::clone(backend.runs.lock().last().expect("a run"));
+    newest.end_with(end);
+    settle().await;
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    settle().await;
+    supervisor.observe("wl_1")
 }
 
 /// Lets every task the supervisor spawned run until it waits on the clock again.
@@ -377,6 +458,264 @@ async fn a_stopped_run_is_observed_stopped_and_not_ended() {
     settle().await;
     assert_eq!(supervisor.observe("wl_1"), WorkloadObservation::Stopped);
     assert_eq!(supervisor.stop("wl_1").await.expect("a second stop"), None);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Restart by policy (ADR 0056 decision 5, bundle `0.34.0`), on tokio's paused clock.
+// ---------------------------------------------------------------------------------------------
+
+/// Under `on-failure`, an end at `memory.max` is a failure whatever its status: a wait, then a
+/// new run, and between the two the supervisor observes the back-off.
+#[tokio::test(start_paused = true)]
+async fn an_end_at_memory_max_is_a_failure_under_on_failure() {
+    let (backend, supervisor) = supervised();
+    supervisor
+        .start(&run_under(1, "on-failure"))
+        .await
+        .expect("the run starts");
+    let at_limit = WorkloadRunEnd {
+        code: Some(0),
+        signal: None,
+        limit: true,
+    };
+    let observed = end_newest(&backend, &supervisor, at_limit.clone()).await;
+    assert_eq!(
+        observed,
+        WorkloadObservation::Backoff {
+            run: 1,
+            end: at_limit,
+            delay_ms: WORKLOAD_BACKOFF_BASE_MS,
+        }
+    );
+    assert_eq!(backend.spawns.lock().len(), 1, "no run before the wait");
+    tokio::time::sleep(Duration::from_millis(WORKLOAD_BACKOFF_BASE_MS)).await;
+    settle().await;
+    let spawns = backend.spawns.lock().clone();
+    assert_eq!(
+        spawns.iter().map(|(run, _)| *run).collect::<Vec<_>>(),
+        [1, 2]
+    );
+    assert!(matches!(
+        supervisor.observe("wl_1"),
+        WorkloadObservation::Running { run: 2, .. }
+    ));
+}
+
+/// Under `on-failure` status 0 ends the workload; under `always` it is restarted.
+#[tokio::test(start_paused = true)]
+async fn an_exit_0_ends_under_on_failure_and_restarts_under_always() {
+    let (backend, supervisor) = supervised();
+    supervisor
+        .start(&run_under(1, "on-failure"))
+        .await
+        .expect("the run starts");
+    let observed = end_newest(&backend, &supervisor, status(0)).await;
+    assert_eq!(
+        observed,
+        WorkloadObservation::Ended {
+            run: 1,
+            end: status(0)
+        }
+    );
+    tokio::time::sleep(Duration::from_mins(1)).await;
+    settle().await;
+    assert_eq!(backend.spawns.lock().len(), 1);
+
+    let (backend, supervisor) = supervised();
+    supervisor
+        .start(&run_under(1, "always"))
+        .await
+        .expect("the run starts");
+    let observed = end_newest(&backend, &supervisor, status(0)).await;
+    assert!(
+        matches!(observed, WorkloadObservation::Backoff { run: 1, .. }),
+        "{observed:?}"
+    );
+    tokio::time::sleep(Duration::from_millis(WORKLOAD_BACKOFF_BASE_MS)).await;
+    settle().await;
+    assert_eq!(backend.spawns.lock().len(), 2);
+}
+
+/// A stop during the back-off ends it: no run follows, and the stop signals no one.
+#[tokio::test(start_paused = true)]
+async fn a_stop_in_the_backoff_starts_nothing() {
+    let (backend, supervisor) = supervised();
+    supervisor
+        .start(&run_under(1, "always"))
+        .await
+        .expect("the run starts");
+    end_newest(&backend, &supervisor, status(1)).await;
+    assert_eq!(supervisor.stop("wl_1").await.expect("the stop ends"), None);
+    assert_eq!(supervisor.observe("wl_1"), WorkloadObservation::Stopped);
+    tokio::time::sleep(Duration::from_mins(5)).await;
+    settle().await;
+    assert_eq!(backend.spawns.lock().len(), 1);
+    assert_eq!(supervisor.observe("wl_1"), WorkloadObservation::Stopped);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_backoff_doubles_from_1000_ms_to_60000_ms() {
+    let (backend, supervisor) = supervised();
+    *backend.ends_after.lock() = Some((Duration::ZERO, status(3)));
+    supervisor
+        .start(&run_under(1, "on-failure"))
+        .await
+        .expect("the run starts");
+    // Waits of 183 s in all bring the ninth run; 30 s more is short of its own wait.
+    tokio::time::sleep(Duration::from_secs(183 + 30)).await;
+    settle().await;
+    assert_eq!(
+        waits(&backend, &[])[..8],
+        [1_000, 2_000, 4_000, 8_000, 16_000, 32_000, 60_000, 60_000]
+    );
+}
+
+/// Three failed ends, then a run of `ran`, then a failed end: the wait after that end.
+async fn wait_after_three_ends_and_a_run_of(ran: Duration) -> u64 {
+    let (backend, supervisor) = supervised();
+    for _ in 0..3 {
+        backend
+            .scripted
+            .lock()
+            .push_back((Duration::ZERO, status(1)));
+    }
+    backend.scripted.lock().push_back((ran, status(1)));
+    supervisor
+        .start(&run_under(1, "on-failure"))
+        .await
+        .expect("the run starts");
+    tokio::time::sleep(Duration::from_secs(7) + ran + Duration::from_mins(1)).await;
+    settle().await;
+    let durations = [Duration::ZERO, Duration::ZERO, Duration::ZERO, ran];
+    let waits = waits(&backend, &durations);
+    assert_eq!(waits[..3], [1_000, 2_000, 4_000]);
+    waits[3]
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_run_of_workload_stable_ms_resets_the_backoff() {
+    assert_eq!(WORKLOAD_STABLE_MS, 30_000);
+    assert_eq!(
+        wait_after_three_ends_and_a_run_of(Duration::from_millis(WORKLOAD_STABLE_MS)).await,
+        1_000
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_run_short_of_workload_stable_ms_keeps_the_backoff() {
+    assert_eq!(
+        wait_after_three_ends_and_a_run_of(Duration::from_millis(WORKLOAD_STABLE_MS - 1)).await,
+        8_000
+    );
+}
+
+/// Drives `supervisor` through `ends` consecutive failed ends of runs that start one after
+/// another, answering the observation after each end.
+async fn consecutive_ends(
+    backend: &FakeBackend,
+    supervisor: &WorkloadSupervisor,
+    ends: u32,
+) -> Vec<WorkloadObservation> {
+    let mut observed = Vec::new();
+    for index in 0..ends {
+        assert_eq!(
+            backend.spawns.lock().len(),
+            usize::try_from(index + 1).expect("a count"),
+            "one run per end so far"
+        );
+        let observation = end_newest(backend, supervisor, status(1)).await;
+        if let WorkloadObservation::Backoff { delay_ms, .. } = observation {
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            settle().await;
+        }
+        observed.push(observation);
+    }
+    observed
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_99th_consecutive_end_backs_off_and_the_100th_fails() {
+    assert_eq!(MAX_WORKLOAD_CONSECUTIVE_RESTARTS, 100);
+    let (backend, supervisor) = supervised();
+    supervisor
+        .start(&run_under(1, "always"))
+        .await
+        .expect("the run starts");
+    let observed = consecutive_ends(&backend, &supervisor, 100).await;
+    assert!(
+        matches!(
+            observed[98],
+            WorkloadObservation::Backoff {
+                run: 99,
+                delay_ms: WORKLOAD_BACKOFF_MAX_MS,
+                ..
+            }
+        ),
+        "{:?}",
+        observed[98]
+    );
+    assert_eq!(
+        observed[99],
+        WorkloadObservation::Exhausted {
+            run: 100,
+            end: status(1)
+        }
+    );
+    assert_eq!(supervisor.observe("wl_1"), observed[99]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn no_spawn_follows_the_100th_consecutive_end() {
+    let (backend, supervisor) = supervised();
+    supervisor
+        .start(&run_under(1, "always"))
+        .await
+        .expect("the run starts");
+    consecutive_ends(&backend, &supervisor, 100).await;
+    assert_eq!(backend.spawns.lock().len(), 100);
+    tokio::time::sleep(Duration::from_mins(1)).await;
+    settle().await;
+    assert_eq!(backend.spawns.lock().len(), 100);
+    assert!(
+        backend.cgroups.lock().is_empty(),
+        "the last run's cgroup is removed"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_start_after_the_bound_resets_its_backoff() {
+    let (backend, supervisor) = supervised();
+    supervisor
+        .start(&run_under(1, "always"))
+        .await
+        .expect("the run starts");
+    consecutive_ends(&backend, &supervisor, 100).await;
+    supervisor
+        .start(&run_under(101, "always"))
+        .await
+        .expect("a start after the bound");
+    let ended_at = Instant::now();
+    let observed = end_newest(&backend, &supervisor, status(1)).await;
+    assert!(
+        matches!(
+            observed,
+            WorkloadObservation::Backoff {
+                run: 101,
+                delay_ms: WORKLOAD_BACKOFF_BASE_MS,
+                ..
+            }
+        ),
+        "{observed:?}"
+    );
+    tokio::time::sleep(Duration::from_millis(WORKLOAD_BACKOFF_BASE_MS)).await;
+    settle().await;
+    let spawns = backend.spawns.lock().clone();
+    assert_eq!(spawns.len(), 102);
+    assert_eq!(spawns[101].0, 102);
+    assert_eq!(
+        spawns[101].1 - ended_at,
+        Duration::from_millis(WORKLOAD_BACKOFF_BASE_MS)
+    );
 }
 
 #[test]

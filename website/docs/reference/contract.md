@@ -81,7 +81,7 @@ like any other directory. Send the segment as written: a client that removes dot
 `/files/` and gets 404. Every other file route refuses `.` with `workspace.path-escape`. A daemon
 that predates the root page answers that code too, and a client may then fall back to the tree.
 
-Release `0.29.0` advertises `substrate-wire/0.33.0` in `x-b10x-contract` and its inner
+Release `0.29.0` advertises `substrate-wire/0.34.0` in `x-b10x-contract` and its inner
 `bundle.json` SHA-256 in `x-b10x-contract-bundle-sha256`. The two headers are one claim. The signed
 outer OCI manifest has a different digest, because it identifies the distribution package and not
 the inner contract manifest.
@@ -90,7 +90,7 @@ the inner contract manifest.
 `/v1/sessions` in bundle `0.15.0`, and no `/v1/pipe-sessions` compatibility alias is served.
 
 Frozen compatibility declarations and route/schema details are in the
-[0.33.0 bundle](https://github.com/beyond10x/substrate/tree/0.29.0/contracts/substrate-wire/0.33.0).
+[0.34.0 bundle](https://github.com/beyond10x/substrate/tree/0.29.0/contracts/substrate-wire/0.34.0).
 See [system model and derivation](../concepts/model.md) for which artifacts are generated and
 [status](../status.md) for release maturity.
 
@@ -146,14 +146,20 @@ Served only where the machine also publishes `image.oci`.
 | `GET` | `/v1/workloads/{workload_id}` | read one workload |
 | `POST` | `/v1/workloads/{workload_id}/stop` | stop it: `SIGTERM`, then a kill after the grace |
 | `POST` | `/v1/workloads/{workload_id}/start` | start a stopped, exited or failed workload |
+| `POST` | `/v1/workloads/{workload_id}/restart` | stop its run and start a new one, under one operation |
+| `POST` | `/v1/workloads/{workload_id}/lease/renew` | move the end of its lease |
 | `GET` | `/v1/workloads/{workload_id}/logs` | read the newest lines of its output |
 | `DELETE` | `/v1/workloads/{workload_id}` | delete a workload at rest |
 
 A workload runs one program from an image the subject uploaded, confined exactly as an exec on the
-host driver, until it is stopped. It has no timeout; `restart` is `never` in bundle `0.33.0`. A
-workload does not survive its daemon: after a restart the daemon removes every cgroup of a running
-workload and relaunches it as a new run. Served only where the machine publishes
-`workload.supervised`.
+host driver, until it is stopped. It has no timeout. A workload does not survive its daemon: after
+a restart the daemon removes every cgroup of a running workload and relaunches it as a new run.
+Served only where the machine publishes `workload.supervised`.
+
+From bundle `0.34.0` `restart` is `never`, `on-failure` (a run that fails is started again after a
+back-off of 1 s doubling to 60 s) or `always`; the 100th consecutive end leaves it `failed`. A
+deploy may name `lease_ttl`: unrenewed, the daemon stops the workload once the lease ends, with the
+cause `lease-expired`.
 
 ## Sessions
 

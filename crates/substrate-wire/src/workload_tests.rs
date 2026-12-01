@@ -1,16 +1,18 @@
-//! The workload family of ADR 0056, first slice (bundle `0.33.0`): the wire half.
+//! The workload family of ADR 0056 (bundles `0.33.0` and `0.34.0`): the wire half.
 
 use serde_json::json;
 
 use crate::{
-    Event, EventCause, MAX_WORKLOAD_ID_CHARS, MAX_WORKLOAD_LOG_BYTES, MAX_WORKLOAD_LOG_LINE_BYTES,
-    MAX_WORKLOAD_LOG_READ_BYTES, MAX_WORKLOADS_PER_DEPLOYMENT, MAX_WORKLOADS_PER_SUBJECT,
+    Event, EventCause, MAX_LEASE_TTL_MS, MAX_WORKLOAD_CONSECUTIVE_RESTARTS, MAX_WORKLOAD_ID_CHARS,
+    MAX_WORKLOAD_LOG_BYTES, MAX_WORKLOAD_LOG_LINE_BYTES, MAX_WORKLOAD_LOG_READ_BYTES,
+    MAX_WORKLOADS_PER_DEPLOYMENT, MAX_WORKLOADS_PER_SUBJECT, MIN_LEASE_TTL_MS,
     PROCESS_STOP_GRACE_MS, WORKLOAD_BACKOFF_BASE_MS, WORKLOAD_BACKOFF_MAX_MS,
     WORKLOAD_CPU_OVER_CEILING, WORKLOAD_EVENT_TRANSITIONS, WORKLOAD_LIMIT, WORKLOAD_NAME_TAKEN,
-    WORKLOAD_NOT_FOUND, WORKLOAD_NOT_STOPPED, WORKLOAD_REFUSALS, WORKLOAD_STOP_GRACE_MS,
-    WORKLOAD_SUPERVISED_FACT, WORKLOAD_UNSERVED, WorkloadDeployInput, WorkloadExitCause,
-    WorkloadLastExit, WorkloadState, WorkloadTransition, valid_workload_id,
-    validate_workload_deploy, workload_backoff_ms, workload_refusal,
+    WORKLOAD_NOT_FOUND, WORKLOAD_NOT_STOPPED, WORKLOAD_REFUSALS, WORKLOAD_STABLE_MS,
+    WORKLOAD_STOP_GRACE_MS, WORKLOAD_SUPERVISED_FACT, WORKLOAD_UNSERVED, WorkloadDeployInput,
+    WorkloadExitCause, WorkloadLastExit, WorkloadState, WorkloadTransition,
+    canonical_request_hash_v2, valid_workload_id, validate_workload_deploy, workload_backoff_ms,
+    workload_refusal,
 };
 
 fn deploy() -> serde_json::Value {
@@ -65,25 +67,35 @@ fn the_story_spec_is_a_valid_deploy() {
     assert_eq!(serde_json::to_value(&input).expect("serializes"), deploy());
 }
 
+/// Bundle `0.34.0` widens the enum to the three policies of ADR 0056 decision 2; any other word
+/// is still not a deploy.
 #[test]
-fn a_restart_other_than_never_is_not_a_deploy_of_this_slice() {
-    for restart in ["on-failure", "always", "sometimes"] {
+fn the_restart_policies_are_never_on_failure_and_always() {
+    for restart in ["never", "on-failure", "always"] {
         let mut value = deploy();
         value["restart"] = json!(restart);
-        assert!(parse(value).is_err(), "{restart}");
+        let input = parse(value.clone()).unwrap_or_else(|error| panic!("{restart}: {error}"));
+        assert_eq!(validate_workload_deploy(&input), Ok(()), "{restart}");
+        assert_eq!(serde_json::to_value(&input).expect("serializes"), value);
     }
+    let mut value = deploy();
+    value["restart"] = json!("sometimes");
+    assert!(parse(value).is_err());
 }
 
 #[test]
-fn an_exec_limit_or_a_lease_is_not_a_deploy_of_this_slice() {
+fn an_exec_limit_is_not_a_deploy() {
     for member in ["timeout_ms", "cpu_millis", "output_bytes"] {
         let mut value = deploy();
         value["limits"][member] = json!(1_000);
         assert!(parse(value).is_err(), "{member}");
     }
     let mut value = deploy();
-    value["lease_ttl"] = json!(60_000);
-    assert!(parse(value).is_err());
+    value["lease_ttl"] = json!("60s");
+    assert!(
+        parse(value).is_err(),
+        "a lease_ttl is a number of milliseconds"
+    );
     for member in [
         "name", "image", "argv", "env", "restart", "limits", "labels",
     ] {
@@ -183,7 +195,20 @@ fn every_workload_transition_is_a_closed_event_variant() {
         refusal: None,
     };
     let observation = serde_json::to_value(&transition).expect("serializes");
-    assert_eq!(WORKLOAD_EVENT_TRANSITIONS.len(), 7);
+    assert_eq!(
+        WORKLOAD_EVENT_TRANSITIONS,
+        [
+            "workload.deployed",
+            "workload.running",
+            "workload.backoff",
+            "workload.exited",
+            "workload.failed",
+            "workload.stopping",
+            "workload.stopped",
+            "workload.lease-expired",
+            "workload.deleted",
+        ]
+    );
     for name in WORKLOAD_EVENT_TRANSITIONS {
         let valid = event(name, "workload", "wl_1", observation.clone());
         assert_eq!(valid.validate_closed_shape(), Ok(()), "{name}");
@@ -192,8 +217,98 @@ fn every_workload_transition_is_a_closed_event_variant() {
         let other_kind = event(name, "process", "wl_1", observation.clone());
         assert!(other_kind.validate_closed_shape().is_err(), "{name}");
     }
-    let next_slice = event("workload.backoff", "workload", "wl_1", observation);
-    assert!(next_slice.validate_closed_shape().is_err());
+    let unserved = event("workload.replaced", "workload", "wl_1", observation);
+    assert!(unserved.validate_closed_shape().is_err());
+}
+
+/// ADR 0056 decision 5: the run that resets the back-off and the bound of consecutive ends.
+#[test]
+fn the_restart_bounds_are_the_figures_of_adr_0056() {
+    assert_eq!(WORKLOAD_STABLE_MS, 30_000);
+    assert_eq!(MAX_WORKLOAD_CONSECUTIVE_RESTARTS, 100);
+}
+
+/// The backoff state and the lease-expired cause are words of the record (decision 4 and 5).
+#[test]
+fn backoff_is_a_state_and_lease_expired_a_cause() {
+    assert_eq!(
+        serde_json::to_value(WorkloadState::Backoff).expect("serializes"),
+        json!("backoff")
+    );
+    assert_eq!(
+        WorkloadState::parse("backoff"),
+        Some(WorkloadState::Backoff)
+    );
+    assert!(!WorkloadState::Backoff.is_at_rest());
+    assert_eq!(
+        serde_json::to_value(WorkloadExitCause::LeaseExpired).expect("serializes"),
+        json!("lease-expired")
+    );
+}
+
+/// The deploy schema of bundle `0.34.0` and the wire crate's own check both hold `lease_ttl` to
+/// `MIN_LEASE_TTL_MS..=MAX_LEASE_TTL_MS`.
+fn lease_ttl_is_taken(lease_ttl: u64) -> bool {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../contracts/substrate-wire/0.34.0/schemas/inputs/workloads-deploy.json");
+    let schema: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display())),
+    )
+    .expect("the deploy schema");
+    let member = &schema["properties"]["lease_ttl"];
+    assert_eq!(member["type"], "integer", "{schema}");
+    let schema_takes = member["minimum"]
+        .as_u64()
+        .is_some_and(|min| lease_ttl >= min)
+        && member["maximum"]
+            .as_u64()
+            .is_some_and(|max| lease_ttl <= max);
+    let mut value = deploy();
+    value["lease_ttl"] = json!(lease_ttl);
+    let wire_takes = parse(value).is_ok_and(|input| {
+        input.lease_ttl == Some(lease_ttl) && validate_workload_deploy(&input).is_ok()
+    });
+    assert_eq!(
+        schema_takes, wire_takes,
+        "{lease_ttl}: the schema and the wire crate disagree"
+    );
+    if !wire_takes {
+        let mut value = deploy();
+        value["lease_ttl"] = json!(lease_ttl);
+        if let Ok(input) = parse(value) {
+            assert_eq!(validate_workload_deploy(&input), Err("lease_ttl"));
+        }
+    }
+    wire_takes
+}
+
+#[test]
+fn lease_ttl_takes_1000_and_refuses_999() {
+    assert_eq!(MIN_LEASE_TTL_MS, 1_000);
+    assert!(lease_ttl_is_taken(1_000));
+    assert!(!lease_ttl_is_taken(999));
+}
+
+#[test]
+fn lease_ttl_takes_86400000_and_refuses_86400001() {
+    assert_eq!(MAX_LEASE_TTL_MS, 86_400_000);
+    assert!(lease_ttl_is_taken(86_400_000));
+    assert!(!lease_ttl_is_taken(86_400_001));
+}
+
+/// A regression guard: a `never` deploy without `lease_ttl` hashes as it did on bundle
+/// `0.33.0`. The literal was computed on main at `10b5607e5`, before bundle `0.34.0`.
+#[test]
+fn a_never_deploy_hashes_as_on_0_33_0() {
+    const ON_0_33_0: &str = "59f2cd668b9c67a9cf5dbef9bd056cb4817ea8380f55a47619a48e0cae8da3f7";
+    let raw = deploy();
+    let typed = serde_json::to_value(parse(raw.clone()).expect("parses")).expect("serializes");
+    for value in [&raw, &typed] {
+        assert_eq!(
+            canonical_request_hash_v2("POST", "/v1/workloads", value, None).expect("hashes"),
+            ON_0_33_0
+        );
+    }
 }
 
 #[test]

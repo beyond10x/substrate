@@ -1,0 +1,15 @@
+{
+  "$id": "urn:b10x:substrate-wire:0.34.0:address:images-delete",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "digest": {
+      "$ref": "../common.json#/$defs/digest"
+    }
+  },
+  "required": [
+    "digest"
+  ],
+  "title": "images-delete normalized route address",
+  "type": "object"
+}

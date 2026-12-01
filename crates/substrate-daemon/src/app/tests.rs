@@ -2546,9 +2546,15 @@ mod workload_driver {
         pub(in crate::app::tests) observations: Mutex<HashMap<String, WorkloadObservation>>,
         /// The lines every ring answers.
         pub(in crate::app::tests) lines: Mutex<Vec<WorkloadLogLine>>,
+        /// Whether a stop fails before it signals anything.
+        pub(in crate::app::tests) failing_stop: AtomicBool,
+        /// Called with the workload's id at the start of every stop, before the driver acts.
+        pub(in crate::app::tests) on_stop: Mutex<Option<StopHook>>,
         /// The digest of each upload's bytes, by key.
         uploads: Mutex<HashMap<String, Vec<u8>>>,
     }
+
+    pub(in crate::app::tests) type StopHook = Arc<dyn Fn(&str) + Send + Sync>;
 
     impl WorkloadMemory {
         pub(in crate::app::tests) fn calls(&self) -> Vec<String> {
@@ -2617,6 +2623,67 @@ mod workload_driver {
         (directory, app, memory, store)
     }
 
+    /// The system's clock and identifiers, its wall clock moved ahead by what a case adds.
+    #[derive(Default)]
+    pub(in crate::app::tests) struct AheadClock {
+        pub(in crate::app::tests) ahead: Mutex<chrono::Duration>,
+    }
+
+    impl crate::app::Authority for AheadClock {
+        fn now(&self) -> chrono::DateTime<chrono::Utc> {
+            chrono::Utc::now() + *self.ahead.lock()
+        }
+
+        fn request_id(&self) -> String {
+            crate::app::SystemAuthority.request_id()
+        }
+
+        fn workspace_id(&self) -> String {
+            crate::app::SystemAuthority.workspace_id()
+        }
+
+        fn exec_id(&self) -> String {
+            crate::app::SystemAuthority.exec_id()
+        }
+
+        fn session_id(&self) -> String {
+            crate::app::SystemAuthority.session_id()
+        }
+
+        fn snapshot_id(&self) -> String {
+            crate::app::SystemAuthority.snapshot_id()
+        }
+
+        fn lease_clock(&self) -> Result<substrate_store::LeaseClock, String> {
+            crate::app::SystemAuthority.lease_clock()
+        }
+    }
+
+    /// [`workload_app`] whose wall clock a case moves ahead through the answered clock.
+    pub(in crate::app::tests) fn workload_app_ahead(
+        deployment: &str,
+    ) -> (
+        tempfile::TempDir,
+        Arc<crate::app::App>,
+        Arc<WorkloadMemory>,
+        Arc<Store>,
+        Arc<AheadClock>,
+    ) {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let memory = Arc::new(WorkloadMemory::default());
+        *memory.snapshot.lock() = Some(workload_snapshot(directory.path(), |_| {}));
+        let store = Arc::new(Store::open(":memory:").expect("state store"));
+        let clock = Arc::new(AheadClock::default());
+        let app = crate::app::App::with_authority(
+            Arc::clone(&store),
+            Arc::new(WorkloadDriver(Arc::clone(&memory))),
+            deployment,
+            Arc::clone(&clock) as Arc<dyn crate::app::Authority>,
+        )
+        .expect("application");
+        (directory, app, memory, store, clock)
+    }
+
     fn applied(run: &WorkloadRun) -> WorkloadApplied {
         WorkloadApplied {
             image: run.spec.image.clone(),
@@ -2648,6 +2715,7 @@ mod workload_driver {
                 run.id.clone(),
                 WorkloadObservation::Running {
                     run: run.run,
+                    previous_end: None,
                     applied: applied.clone(),
                 },
             );
@@ -2673,13 +2741,24 @@ mod workload_driver {
                 run.id.clone(),
                 WorkloadObservation::Running {
                     run: run.run,
+                    previous_end: None,
                     applied,
                 },
             );
         }
 
         async fn workload_stop(&self, id: &str) -> Result<Option<WorkloadRunEnd>, DriverError> {
+            let hook = self.0.on_stop.lock().clone();
+            if let Some(hook) = hook {
+                hook(id);
+            }
             self.0.calls.lock().push(format!("stop {id}"));
+            if self.0.failing_stop.load(Ordering::SeqCst) {
+                return Err(DriverError::failed(
+                    "workload.cgroup-not-empty",
+                    "a stop that fails",
+                ));
+            }
             let held = self.0.cgroups.lock().remove(id);
             self.0
                 .observations

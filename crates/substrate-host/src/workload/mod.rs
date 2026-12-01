@@ -14,6 +14,15 @@
 //! restart (decision 8) never spawns while a cgroup of the workload exists: it retries the
 //! removal with the back-off of decision 5 until it succeeds ([`WorkloadSupervisor::relaunch`]).
 //!
+//! **A run that ends on its own is restarted by its policy** (decision 5, bundle `0.34.0`).
+//! Under `on-failure` an end other than exit status 0 (a signal, a limit, another status) is
+//! followed by a back-off and the next run; under `always` every end is. The back-off after the
+//! `k`-th consecutive end is [`workload_backoff_ms`]`(k - 1)`; a run of
+//! [`substrate_wire::WORKLOAD_STABLE_MS`] resets the count, a start resets it, and the
+//! [`substrate_wire::MAX_WORKLOAD_CONSECUTIVE_RESTARTS`]-th consecutive end spawns nothing
+//! ([`WorkloadObservation::Exhausted`]). A stop is never an end of the policy: the stopping run
+//! is owned by the stop, and a stop during the back-off ends it.
+//!
 //! **A workload does not survive its daemon.** Its run is `kill_on_drop` and
 //! `--die-with-parent`, as an exec's is; the cgroup it leaves is removed by the next daemon's
 //! reconcile before anything is spawned again.
@@ -29,8 +38,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use parking_lot::Mutex;
 use substrate_wire::{
-    WORKLOAD_STOP_GRACE_MS, WorkloadApplied, WorkloadDeployInput, WorkloadLogLine,
-    workload_backoff_ms,
+    MAX_WORKLOAD_CONSECUTIVE_RESTARTS, WORKLOAD_STABLE_MS, WORKLOAD_STOP_GRACE_MS, WorkloadApplied,
+    WorkloadDeployInput, WorkloadLogLine, WorkloadRestart, workload_backoff_ms,
 };
 
 pub(crate) use log::WorkloadLog;
@@ -46,6 +55,9 @@ const END_SETTLE: Duration = Duration::from_secs(2);
 
 /// A start naming a workload while a cgroup of it exists (decision 8): nothing is spawned.
 pub const CGROUP_PRESENT: &str = "workload.cgroup-present";
+/// A restart's spawn that a stop or a start overtook: its run was stopped at once. Never
+/// observed; the stop or the start owns the workload.
+const SUPERSEDED: &str = "workload.restart-superseded";
 
 /// The fact `workload.supervised` (decision 1): published only where the exec confinement floor
 /// and a throwaway image-view run were both proved, never from configuration.
@@ -79,21 +91,35 @@ pub struct WorkloadRunEnd {
 }
 
 /// What the supervisor knows of a workload.
+// One observation per workload, read once a maintenance round; `Running` carries the applied
+// record and the end before it by value, as the daemon writes both.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq)]
 pub enum WorkloadObservation {
     /// No run and nothing pending: a workload this daemon never ran, or one it forgot.
     Absent,
     /// A relaunch waits for the removal of a cgroup of the workload: nothing is known of a run.
     Unknown,
+    /// Run `run` runs. `previous_end` is the end of the run before it when the restart policy
+    /// started this one, so an observer that missed the back-off still sees that end.
     Running {
         run: u64,
+        previous_end: Option<WorkloadRunEnd>,
         applied: WorkloadApplied,
     },
-    /// The run ended on its own; its cgroup was removed.
-    Ended {
+    /// The run ended on its own and its cgroup was removed; the restart policy starts the next
+    /// after `delay_ms`.
+    Backoff {
         run: u64,
         end: WorkloadRunEnd,
+        delay_ms: u64,
     },
+    /// The run ended on its own and no run follows: the policy is `never`, or `on-failure` saw
+    /// exit status 0. Its cgroup was removed.
+    Ended { run: u64, end: WorkloadRunEnd },
+    /// The run was the [`MAX_WORKLOAD_CONSECUTIVE_RESTARTS`]-th consecutive end of the policy:
+    /// its cgroup was removed and no run follows until a start.
+    Exhausted { run: u64, end: WorkloadRunEnd },
     /// A stop ended the run; its cgroup was observed empty and removed.
     Stopped,
     /// A relaunch's spawn was refused, with the refusal.
@@ -174,6 +200,9 @@ struct Current {
     run: u64,
     control: Spawned,
     stopping: bool,
+    /// When the run was spawned, on tokio's clock: a run of [`WORKLOAD_STABLE_MS`] resets the
+    /// back-off.
+    started: tokio::time::Instant,
 }
 
 #[derive(Default)]
@@ -181,8 +210,19 @@ struct Entry {
     log: Arc<Mutex<WorkloadLog>>,
     current: Option<Current>,
     observation: Option<WorkloadObservation>,
-    /// Bumped by every start, relaunch and forget, so a task of an earlier one writes nothing.
+    /// Bumped by every start, relaunch and stop, so a task of an earlier one writes nothing.
     generation: u64,
+    /// The consecutive ends of the restart policy since the last start or stable run.
+    consecutive: u32,
+}
+
+/// Whether `restart` starts another run after `end`. The daemon's own stop never reaches here.
+fn restarts_after(restart: WorkloadRestart, end: &WorkloadRunEnd) -> bool {
+    match restart {
+        WorkloadRestart::Never => false,
+        WorkloadRestart::OnFailure => end.code != Some(0) || end.signal.is_some() || end.limit,
+        WorkloadRestart::Always => true,
+    }
 }
 
 /// The runs of every workload of this driver.
@@ -208,12 +248,14 @@ impl WorkloadSupervisor {
         }
     }
 
-    /// Starts `run` now. Refused, with nothing spawned, while a cgroup of the workload exists.
+    /// Starts `run` now and resets the count of consecutive ends. Refused, with nothing spawned,
+    /// while a cgroup of the workload exists.
     pub(crate) async fn start(&self, run: &WorkloadRun) -> Result<WorkloadApplied, DriverError> {
         let generation = {
             let mut entries = self.entries.lock();
             let entry = entries.entry(run.id.clone()).or_default();
             entry.generation += 1;
+            entry.consecutive = 0;
             entry.generation
         };
         launch(&self.backend, &self.entries, run, generation).await
@@ -338,6 +380,29 @@ async fn launch(
     run: &WorkloadRun,
     generation: u64,
 ) -> Result<WorkloadApplied, DriverError> {
+    let control = spawn_run(backend, entries, run, None, None).await?;
+    let applied = control.applied();
+    tokio::spawn(watch(
+        Arc::clone(backend),
+        Arc::clone(entries),
+        run.clone(),
+        generation,
+        control,
+    ));
+    Ok(applied)
+}
+
+/// One spawn of `run` where no cgroup of its workload exists, recorded as the current run.
+///
+/// A restart passes the `generation` it belongs to: a stop or a start that came while the spawn
+/// was under way owns the workload then, so the new run is stopped at once and `None` answered.
+async fn spawn_run(
+    backend: &Arc<dyn RunBackend>,
+    entries: &Arc<Mutex<HashMap<String, Entry>>>,
+    run: &WorkloadRun,
+    previous_end: Option<WorkloadRunEnd>,
+    generation: Option<u64>,
+) -> Result<Spawned, DriverError> {
     if !backend.cgroups(&run.id)?.is_empty() {
         return Err(DriverError::failed(
             CGROUP_PRESENT,
@@ -347,28 +412,68 @@ async fn launch(
     let log = Arc::clone(&entries.lock().entry(run.id.clone()).or_default().log);
     let control = backend.spawn(run, log).await?;
     let applied = control.applied();
-    {
+    let superseded = {
         let mut guard = entries.lock();
         let entry = guard.entry(run.id.clone()).or_default();
-        entry.current = Some(Current {
-            run: run.run,
-            control: Arc::clone(&control),
-            stopping: false,
-        });
-        entry.observation = Some(WorkloadObservation::Running {
-            run: run.run,
-            applied: applied.clone(),
-        });
+        if generation.is_some_and(|generation| generation != entry.generation) {
+            true
+        } else {
+            entry.current = Some(Current {
+                run: run.run,
+                control: Arc::clone(&control),
+                stopping: false,
+                started: tokio::time::Instant::now(),
+            });
+            entry.observation = Some(WorkloadObservation::Running {
+                run: run.run,
+                previous_end,
+                applied,
+            });
+            false
+        }
+    };
+    if superseded {
+        if let Err(error) = stop_run(
+            control.as_ref(),
+            Duration::from_millis(WORKLOAD_STOP_GRACE_MS),
+        )
+        .await
+        {
+            tracing::warn!(workload = %run.id, code = error.code, "superseded workload run");
+        }
+        return Err(DriverError::failed(
+            SUPERSEDED,
+            "A stop or a start came while the restart spawned, so its run was stopped.",
+        ));
     }
-    let entries = Arc::clone(entries);
-    let id = run.id.clone();
-    let number = run.run;
-    tokio::spawn(async move {
+    Ok(control)
+}
+
+/// What the end of a run leads to, decided under the lock.
+enum AfterEnd {
+    /// A stop, a start or a forget owns the workload: nothing more of this task.
+    Done,
+    /// Back off for this many milliseconds, then spawn the next run.
+    Backoff(u64),
+}
+
+/// Watches the runs of one start: each end is recorded, and the restart policy spawns the next
+/// run after its back-off, until a stop, an end the policy does not restart, or the
+/// [`MAX_WORKLOAD_CONSECUTIVE_RESTARTS`]-th consecutive end.
+async fn watch(
+    backend: Arc<dyn RunBackend>,
+    entries: Arc<Mutex<HashMap<String, Entry>>>,
+    mut run: WorkloadRun,
+    generation: u64,
+    mut control: Spawned,
+) {
+    loop {
         let end = control.ended().await;
+        let number = run.run;
         // A stop that began owns the cgroup: it signals, kills, observes and removes it.
         let stopping = entries
             .lock()
-            .get(&id)
+            .get(&run.id)
             .and_then(|entry| entry.current.as_ref())
             .is_none_or(|current| current.run != number || current.stopping);
         if stopping {
@@ -384,20 +489,103 @@ async fn launch(
         }
         .await;
         if let Err(error) = removed {
-            tracing::warn!(workload = %id, code = error.code, "workload cgroup after its end");
+            tracing::warn!(workload = %run.id, code = error.code, "workload cgroup after its end");
         }
-        let mut guard = entries.lock();
-        if let Some(entry) = guard.get_mut(&id)
-            && entry
-                .current
-                .as_ref()
-                .is_some_and(|current| current.run == number && !current.stopping)
-        {
-            entry.current = None;
-            if entry.generation == generation {
-                entry.observation = Some(WorkloadObservation::Ended { run: number, end });
+        let after = record_end(&entries, &run, generation, end.clone());
+        let AfterEnd::Backoff(delay_ms) = after else {
+            return;
+        };
+        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+        if !clear_for_restart(&backend, &entries, &run.id, generation).await {
+            return;
+        }
+        run.run = number + 1;
+        match spawn_run(&backend, &entries, &run, Some(end), Some(generation)).await {
+            Ok(next) => control = next,
+            Err(error) => {
+                if error.code != SUPERSEDED
+                    && current_generation(&entries, &run.id, generation)
+                    && let Some(entry) = entries.lock().get_mut(&run.id)
+                {
+                    entry.observation = Some(WorkloadObservation::Failed {
+                        run: run.run,
+                        code: error.code,
+                        message: error.message,
+                    });
+                }
+                return;
             }
         }
+    }
+}
+
+/// Records the end of run `run.run` and answers what follows it under the restart policy.
+fn record_end(
+    entries: &Mutex<HashMap<String, Entry>>,
+    run: &WorkloadRun,
+    generation: u64,
+    end: WorkloadRunEnd,
+) -> AfterEnd {
+    let number = run.run;
+    let mut guard = entries.lock();
+    let Some(entry) = guard.get_mut(&run.id) else {
+        return AfterEnd::Done;
+    };
+    let Some(current) = entry
+        .current
+        .as_ref()
+        .filter(|current| current.run == number && !current.stopping)
+    else {
+        return AfterEnd::Done;
+    };
+    let ran = current.started.elapsed();
+    entry.current = None;
+    if entry.generation != generation {
+        return AfterEnd::Done;
+    }
+    if !restarts_after(run.spec.restart, &end) {
+        entry.observation = Some(WorkloadObservation::Ended { run: number, end });
+        return AfterEnd::Done;
+    }
+    if ran >= Duration::from_millis(WORKLOAD_STABLE_MS) {
+        entry.consecutive = 0;
+    }
+    entry.consecutive = entry.consecutive.saturating_add(1);
+    if entry.consecutive >= MAX_WORKLOAD_CONSECUTIVE_RESTARTS {
+        entry.observation = Some(WorkloadObservation::Exhausted { run: number, end });
+        return AfterEnd::Done;
+    }
+    let delay_ms = workload_backoff_ms(entry.consecutive - 1);
+    entry.observation = Some(WorkloadObservation::Backoff {
+        run: number,
+        end,
+        delay_ms,
     });
-    Ok(applied)
+    AfterEnd::Backoff(delay_ms)
+}
+
+/// After a back-off: whether the restart still owns the workload once no cgroup of it exists.
+/// A removal that failed after the end is retried with the back-off of decision 8.
+async fn clear_for_restart(
+    backend: &Arc<dyn RunBackend>,
+    entries: &Mutex<HashMap<String, Entry>>,
+    id: &str,
+    generation: u64,
+) -> bool {
+    if !current_generation(entries, id, generation) {
+        return false;
+    }
+    if backend.cgroups(id).is_ok_and(|cgroups| cgroups.is_empty()) {
+        return true;
+    }
+    let mut failures = 0_u32;
+    while let Err(error) = backend.clear(id).await {
+        tracing::warn!(workload = %id, code = error.code, "workload cgroup removal");
+        tokio::time::sleep(Duration::from_millis(workload_backoff_ms(failures))).await;
+        failures = failures.saturating_add(1);
+        if !current_generation(entries, id, generation) {
+            return false;
+        }
+    }
+    current_generation(entries, id, generation)
 }
