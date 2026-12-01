@@ -51,7 +51,7 @@ scope:
   path: xtask/src/bundle.rs
 - confidence: inferred
   path: xtask/src/bundle/workloads.rs
-revision: 8
+revision: 9
 transitions:
 - {from: "draft", to: "proposed", at: "2026-12-01T00:53:20Z", actor: "human:operator", revision: 7}
 - {from: "proposed", to: "active", at: "2026-12-01T00:53:27Z", actor: "human:operator", revision: 8, decided_on: {"recorded":{"approval":1}}}
@@ -93,6 +93,15 @@ One extension of decision 10: it names `workload.not-found` (404) for a stop, st
 delete of an absent workload or another subject's, and does not name lease renewal. This story
 extends that refusal to lease renewal (§ 5 item 8), consistent with stop, start and restart; the
 code and its status are the ones decision 10 already names.
+
+A second extension, decided 2026-12-01 after the adversary review of the first implementation:
+decisions 2 and 7 do not say what a start or restart of a workload whose lease ended does. A
+start or restart of a workload with `lease_ttl` takes a new lease, expiring `lease_ttl` after
+that operation; the old lease stops nothing after it. A workload whose lease ended while the
+daemon was down is expired by reconcile, not relaunched. The adversary cases
+`adversary_a_start_after_the_lease_ended_is_not_undone_by_that_lease`,
+`adversary_a_restart_after_the_lease_ended_is_not_undone_by_that_lease` and
+`adversary_a_lease_that_ended_while_the_daemon_was_down_is_not_relaunched` decide it.
 
 ## What it adds to the first slice
 

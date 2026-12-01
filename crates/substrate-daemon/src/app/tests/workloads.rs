@@ -1367,3 +1367,5 @@ async fn a_lease_expiry_is_an_operation_of_the_daemon() {
     app.supervise_workloads().await;
     assert_eq!(ledger_rows(&store, SUBJECT), rows_before + 1);
 }
+
+mod adversary;

@@ -61,7 +61,7 @@ pub use sessions::{
     SessionRetireReservation,
 };
 pub use snapshots::SnapshotReadError;
-pub use workloads::{WorkloadEvent, WorkloadRow};
+pub use workloads::{WorkloadEvent, WorkloadRow, WorkloadStep};
 pub use workspaces::{
     PendingWorkspaceDestroy, Tombstone, WorkspaceAdmission, WorkspaceAdoptReservation,
     WorkspaceDestroyReservation, WorkspaceObservationWrite, WorkspaceRootHolder, adopt_not_found,

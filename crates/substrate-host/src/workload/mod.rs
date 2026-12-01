@@ -214,6 +214,18 @@ struct Entry {
     generation: u64,
     /// The consecutive ends of the restart policy since the last start or stable run.
     consecutive: u32,
+    /// A spawn of the restart policy under way, from the generation check before it to the
+    /// superseded check after it.
+    spawning: Option<Spawning>,
+}
+
+/// A restart's spawn under way.
+#[derive(Default)]
+struct Spawning {
+    /// A start that overtook the spawn removed every cgroup of the workload, the spawn's
+    /// included, and its run may own a cgroup of the same name: the spawn's run is dropped
+    /// (`kill_on_drop`) without touching that cgroup.
+    cleared: bool,
 }
 
 /// Whether `restart` starts another run after `end`. The daemon's own stop never reaches here.
@@ -249,15 +261,23 @@ impl WorkloadSupervisor {
     }
 
     /// Starts `run` now and resets the count of consecutive ends. Refused, with nothing spawned,
-    /// while a cgroup of the workload exists.
+    /// while a cgroup of the workload exists, except the cgroup of a restart's spawn this start
+    /// overtook: the start owns the workload, so it removes every cgroup of it first.
     pub(crate) async fn start(&self, run: &WorkloadRun) -> Result<WorkloadApplied, DriverError> {
-        let generation = {
+        let (generation, overtook) = {
             let mut entries = self.entries.lock();
             let entry = entries.entry(run.id.clone()).or_default();
             entry.generation += 1;
             entry.consecutive = 0;
-            entry.generation
+            let overtook = entry
+                .spawning
+                .as_mut()
+                .map(|spawning| spawning.cleared = true);
+            (entry.generation, overtook.is_some())
         };
+        if overtook {
+            self.backend.clear(&run.id).await?;
+        }
         launch(&self.backend, &self.entries, run, generation).await
     }
 
@@ -409,14 +429,39 @@ async fn spawn_run(
             "A cgroup of the workload exists, so no run of it is spawned.",
         ));
     }
-    let log = Arc::clone(&entries.lock().entry(run.id.clone()).or_default().log);
-    let control = backend.spawn(run, log).await?;
-    let applied = control.applied();
-    let superseded = {
+    let log = {
         let mut guard = entries.lock();
         let entry = guard.entry(run.id.clone()).or_default();
-        if generation.is_some_and(|generation| generation != entry.generation) {
-            true
+        if let Some(generation) = generation {
+            if generation != entry.generation {
+                return Err(superseded_error());
+            }
+            entry.spawning = Some(Spawning::default());
+        }
+        Arc::clone(&entry.log)
+    };
+    let control = match backend.spawn(run, log).await {
+        Ok(control) => control,
+        Err(error) => {
+            if generation.is_some()
+                && let Some(entry) = entries.lock().get_mut(&run.id)
+            {
+                entry.spawning = None;
+            }
+            return Err(error);
+        }
+    };
+    let applied = control.applied();
+    let (superseded, cleared) = {
+        let mut guard = entries.lock();
+        let entry = guard.entry(run.id.clone()).or_default();
+        let cleared = generation.is_some()
+            && entry
+                .spawning
+                .take()
+                .is_some_and(|spawning| spawning.cleared);
+        if cleared || generation.is_some_and(|generation| generation != entry.generation) {
+            (true, cleared)
         } else {
             entry.current = Some(Current {
                 run: run.run,
@@ -429,24 +474,31 @@ async fn spawn_run(
                 previous_end,
                 applied,
             });
-            false
+            (false, false)
         }
     };
     if superseded {
-        if let Err(error) = stop_run(
-            control.as_ref(),
-            Duration::from_millis(WORKLOAD_STOP_GRACE_MS),
-        )
-        .await
+        // A start that cleared the workload's cgroups owns a cgroup that may bear this run's
+        // name: the run is dropped, which kills it, and the cgroup left alone.
+        if !cleared
+            && let Err(error) = stop_run(
+                control.as_ref(),
+                Duration::from_millis(WORKLOAD_STOP_GRACE_MS),
+            )
+            .await
         {
             tracing::warn!(workload = %run.id, code = error.code, "superseded workload run");
         }
-        return Err(DriverError::failed(
-            SUPERSEDED,
-            "A stop or a start came while the restart spawned, so its run was stopped.",
-        ));
+        return Err(superseded_error());
     }
     Ok(control)
+}
+
+fn superseded_error() -> DriverError {
+    DriverError::failed(
+        SUPERSEDED,
+        "A stop or a start came while the restart spawned, so its run was stopped.",
+    )
 }
 
 /// What the end of a run leads to, decided under the lock.

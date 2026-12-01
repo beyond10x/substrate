@@ -845,3 +845,5 @@ fn a_workload_cpu_rate_is_its_millicores_per_period() {
     assert_eq!(cpu_quota(1), 1_000);
     assert_eq!(cgroup_name("wl_1", 3), "substrate-wl_1-3");
 }
+
+mod adversary;

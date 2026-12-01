@@ -12,7 +12,8 @@ use std::cell::RefCell;
 
 use rusqlite::{Connection, OptionalExtension as _, TransactionBehavior, params};
 use substrate_wire::{
-    Event, OperationOutcome, Workload, WorkloadAbsence, WorkloadDeployInput, WorkloadTransition,
+    Event, OperationOutcome, Workload, WorkloadAbsence, WorkloadDeployInput, WorkloadState,
+    WorkloadTransition,
 };
 
 use crate::events::{append_event, commit_effect};
@@ -36,6 +37,17 @@ pub struct WorkloadEvent<'a> {
     pub transition: &'static str,
     pub operation: &'a str,
     pub refusal: Option<&'a str>,
+    /// The state and the restart count the event observes when they are not the record's: a
+    /// transition a round caught up, written before the record's own (decision 9: each event
+    /// carries the observation of its own transition).
+    pub step: Option<WorkloadStep>,
+}
+
+/// What a caught-up event observes in place of the record's state and restart count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkloadStep {
+    pub state: WorkloadState,
+    pub restarts: u64,
 }
 
 pub(crate) fn migrate_workloads(connection: &Connection) -> Result<(), StoreError> {
@@ -102,13 +114,16 @@ fn load(
 }
 
 /// The observation of a `workload.*` event: never `env`, never a log byte.
-fn transition(workload: &Workload, refusal: Option<&str>) -> WorkloadTransition {
+fn transition(workload: &Workload, event: WorkloadEvent<'_>) -> WorkloadTransition {
     WorkloadTransition {
         workload: workload.id.clone(),
-        state: workload.observed.map(|observed| observed.state),
-        restarts: workload.restarts,
+        state: event.step.map_or_else(
+            || workload.observed.map(|observed| observed.state),
+            |step| Some(step.state),
+        ),
+        restarts: event.step.map_or(workload.restarts, |step| step.restarts),
         last_exit: workload.last_exit.clone(),
-        refusal: refusal.map(ToOwned::to_owned),
+        refusal: event.refusal.map(ToOwned::to_owned),
     }
 }
 
@@ -142,7 +157,7 @@ fn append_workload_event(
         &actor,
         principal.as_deref(),
         event.operation,
-        Some(serde_json::to_value(transition(workload, event.refusal))?),
+        Some(serde_json::to_value(transition(workload, event))?),
     )
 }
 
@@ -321,6 +336,7 @@ impl Store {
                 transition: "workload.deployed",
                 operation: &row.cause,
                 refusal: None,
+                step: None,
             },
             at,
         )?;
@@ -457,6 +473,7 @@ impl Store {
                         transition: "workload.deleted",
                         operation,
                         refusal: None,
+                        step: None,
                     },
                     terminal_at,
                 )?);
@@ -498,6 +515,7 @@ impl Store {
                 transition: "workload.deleted",
                 operation,
                 refusal: None,
+                step: None,
             },
             at,
         )?;
@@ -669,6 +687,7 @@ mod tests {
                     transition: "workload.running",
                     operation: "op_deploy",
                     refusal: None,
+                    step: None,
                 }],
                 &Utc::now().to_rfc3339(),
             )

@@ -159,7 +159,8 @@ Served only where the machine publishes `workload.supervised`.
 From bundle `0.34.0` `restart` is `never`, `on-failure` (a run that fails is started again after a
 back-off of 1 s doubling to 60 s) or `always`; the 100th consecutive end leaves it `failed`. A
 deploy may name `lease_ttl`: unrenewed, the daemon stops the workload once the lease ends, with the
-cause `lease-expired`.
+cause `lease-expired`. A start or a restart takes a new lease of `lease_ttl`; a lease that ended
+while the daemon was down ends the workload instead of a relaunch.
 
 ## Sessions
 

@@ -22,7 +22,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   and `workload.running` and counts `restarts`, and writes no ledger row. A deploy may name
   `lease_ttl` (1000 to 86400000 ms); unrenewed, the daemon stops the workload as an operation of
   its own actor, durable before the stop, with the cause `lease-expired` and the event
-  `workload.lease-expired`, and keeps the record. A renewal of a workload without a live lease is
+  `workload.lease-expired`, and keeps the record. A start or a restart takes a new lease of
+  `lease_ttl`; a lease that ended while no daemon ran ends the workload instead of its relaunch.
+  A renewal of a workload without a live lease is
   `lease.expired` (409); a restart or renewal of a workload of no or another subject is
   `workload.not-found` (404), each with a vector. A `never` deploy without `lease_ttl` hashes as on
   `0.33.0`. `cargo xtask check-bundle 0.34.0` holds the enum, the lease bounds, the routes and
