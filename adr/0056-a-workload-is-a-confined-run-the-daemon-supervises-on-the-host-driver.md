@@ -17,6 +17,9 @@ Amended by [ADR 0059](0059-the-daemon-unpacks-an-oci-image-by-digest-and-runs-it
 which lets an OCI image supply the default `argv`, `cwd`, `env`, user and stop signal of the
 spec (decision 2).
 
+Amended 2026-12-01 (decisions 7 and 8): a start or restart takes a new lease, and a lease that
+ended while the daemon was down ends the workload at reconciliation instead of a relaunch.
+
 ## Context
 
 The `weft` repository needs a long-lived service on a workstation with no container daemon. What the
@@ -149,6 +152,13 @@ A workload also needs a root of its own: it runs from an image
      would write a row per restart against a subject bound of 100,000 rows and would then refuse
      every other mutation of the subject. They are events and `restarts`. The event cause is the
      operation that last put the workload at desired `running`: the deploy, start or restart.
+   - Amended 2026-12-01, by the operator: **a start or restart takes a new lease.** A start or a
+     restart of a workload whose spec has `lease_ttl` sets its lease to expire `lease_ttl` after
+     that operation, recorded with the operation's record. A lease that ended before it stops
+     nothing after it. Without this, a workload whose lease ended could not run again: a start
+     answered `running` and the next supervision round stopped it under the ended lease, and a
+     renewal is refused `lease.expired` (409). Bundle 0.34.0 serves this; its wire shapes are
+     unchanged.
 
 8. **After a daemon restart a workload is relaunched** (W6). An exec's child dies with the daemon and
    a workload on that confinement does too: a workload does not survive its daemon. Reconciliation
@@ -168,6 +178,11 @@ A workload also needs a root of its own: it runs from an image
    because its spec is stored. A relaunch re-checks the predicates of the spec (`workload.supervised`,
    `image.archive`, an aperture) against the current snapshot; one that no longer holds ends the
    workload `failed`, `cause: start-failed`, with the refusal's code in the event.
+
+   Amended 2026-12-01, by the operator: a record with desired `running` whose lease ended while
+   the daemon was down is not relaunched. Reconciliation removes its cgroups as in step 2 and then
+   expires the lease as decision 7 says (a stop under the daemon's actor, cause `lease-expired`);
+   no run is spawned.
 
 9. **Events and logs.** The event union grows one variant per transition, as ADR 0036 S12 did for
    `process`: closed `resource_kind: workload`, a new `workload-id` (`^wl_[A-Za-z0-9]+$`, at most 32
