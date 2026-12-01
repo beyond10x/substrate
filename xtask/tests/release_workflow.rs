@@ -5446,3 +5446,51 @@ fn every_job_runs_on_a_runner_image_named_by_its_version() {
         }
     }
 }
+
+/// The sandbox builder's download line of the bubblewrap archive, and the stage body after it.
+fn bubblewrap_download() -> (&'static str, &'static str) {
+    let (_, body) = dockerfile_stage("sandbox-builder");
+    let download = body
+        .lines()
+        .find(|line| line.contains("/bubblewrap-0.11.2.tar.xz -o "))
+        .expect("the sandbox builder downloads bubblewrap");
+    let after = body.split_once(download).expect("the download line").1;
+    (download, after)
+}
+
+/// The daemon image fetches bubblewrap once per build; a transient answer from the release host
+/// (HTTP 618, three times on 2026-12-01) must not fail the build, so the download retries a
+/// bounded number of times.
+#[test]
+fn the_bubblewrap_download_retries_a_transient_failure() {
+    let (download, _) = bubblewrap_download();
+    for flag in [
+        "--fail",
+        "--location",
+        "--retry 5",
+        "--retry-all-errors",
+        "--retry-delay 5",
+    ] {
+        assert!(download.contains(flag), "{flag} missing from {download:?}");
+    }
+}
+
+/// Whatever the download does, the archive is checked against its pinned digest before it is
+/// unpacked.
+#[test]
+fn the_bubblewrap_archive_is_checked_against_its_pin_before_it_is_unpacked() {
+    let (_, after) = bubblewrap_download();
+    let check = after
+        .find(
+            "echo '69abc30005d2186baf7737feacd8da35633b93cf5af38838ecff17c5f8e924f6  \
+             /tmp/bubblewrap.tar.xz' | sha256sum -c -",
+        )
+        .expect("the pinned digest checked after the download");
+    let unpack = after
+        .find("tar -xJf /tmp/bubblewrap.tar.xz")
+        .expect("the unpack");
+    assert!(
+        check < unpack,
+        "the digest is checked before the archive is unpacked"
+    );
+}
