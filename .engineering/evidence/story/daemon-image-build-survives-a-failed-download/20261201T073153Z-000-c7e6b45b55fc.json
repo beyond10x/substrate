@@ -1,0 +1,12 @@
+{
+  "at": "2026-12-01T07:31:53Z",
+  "actor": "human:operator",
+  "artifact": "story:daemon-image-build-survives-a-failed-download",
+  "kind": "story",
+  "revision": 6,
+  "change": {
+    "change": "evidence",
+    "kind": "approval",
+    "source": "acceptance critic, three rounds: one outcome per item, the exact five curl flags decided by a named test, the pinned-digest guard decided by its own test (green on main, the retry test red on main)"
+  }
+}
