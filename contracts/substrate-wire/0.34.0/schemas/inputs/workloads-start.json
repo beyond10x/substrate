@@ -1,0 +1,17 @@
+{
+  "$id": "urn:b10x:substrate-wire:0.34.0:input:workloads-start",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Starts the workload from stopped, exited or failed as a new run that restarts counts (ADR 0056 decision 5); from any other state it answers the record unchanged.",
+  "properties": {},
+  "required": [],
+  "title": "workloads-start operation input",
+  "type": "object",
+  "x-b10x-refusals": [
+    {
+      "class": "refused",
+      "code": "workload.not-found",
+      "status": 404
+    }
+  ]
+}

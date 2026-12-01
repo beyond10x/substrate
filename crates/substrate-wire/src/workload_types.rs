@@ -1,9 +1,10 @@
-//! The workload family of ADR 0056, first slice (bundle `0.33.0`): a long-lived, confined run of
+//! The workload family of ADR 0056 (bundles `0.33.0` and `0.34.0`): a long-lived, confined run of
 //! one program from one image, supervised by the daemon on the host driver. Written by hand: no
 //! ESS projection declares it.
 //!
-//! The slice serves `restart: "never"` alone and no `lease_ttl`; the next bundle widens the enum
-//! and adds the lease (`story:a-workload-restarts-by-policy-and-ends-with-its-lease`).
+//! Bundle `0.33.0` served `restart: "never"` alone and no `lease_ttl`; bundle `0.34.0` adds the
+//! policies `on-failure` and `always`, the back-off state, the lease and the restart and renewal
+//! routes.
 
 use std::collections::BTreeMap;
 
@@ -30,12 +31,28 @@ pub const MAX_WORKLOAD_ENV_VALUE_BYTES: usize = 4_096;
 /// The most bytes of `cwd`.
 pub const MAX_WORKLOAD_CWD_BYTES: usize = 4_095;
 
-/// The restart policy of a workload. This slice serves `never` alone; a deploy naming another is
-/// `request.schema-invalid` (ADR 0056, amendment of the first slice).
+/// The restart policy of a workload (ADR 0056 decision 2). Under `on-failure` an end other than
+/// exit status 0 is followed by a back-off and a new run; under `always` every end is, until a
+/// stop. The daemon's own stop is never a failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WorkloadRestart {
     #[serde(rename = "never")]
     Never,
+    #[serde(rename = "on-failure")]
+    OnFailure,
+    #[serde(rename = "always")]
+    Always,
+}
+
+impl WorkloadRestart {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Never => "never",
+            Self::OnFailure => "on-failure",
+            Self::Always => "always",
+        }
+    }
 }
 
 /// The bounds of every run of a workload (ADR 0056 decision 2, W9): no timeout and no cumulative
@@ -71,6 +88,11 @@ pub struct WorkloadDeployInput {
     /// Two to [`MAX_EGRESS_APERTURES`] apertures by name, as an exec start's `sandbox.apertures`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub apertures: Vec<String>,
+    /// The lease of the workload in milliseconds, [`crate::MIN_LEASE_TTL_MS`] to
+    /// [`crate::MAX_LEASE_TTL_MS`] (bundle `0.34.0`): unrenewed, the daemon stops it once the
+    /// lease ends. Absent, the workload holds no lease, and the request hashes as on `0.33.0`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_ttl: Option<u64>,
 }
 
 impl WorkloadDeployInput {
@@ -184,6 +206,12 @@ pub fn validate_workload_deploy(input: &WorkloadDeployInput) -> Result<(), &'sta
     {
         return Err("apertures");
     }
+    if input
+        .lease_ttl
+        .is_some_and(|ttl| !(crate::MIN_LEASE_TTL_MS..=crate::MAX_LEASE_TTL_MS).contains(&ttl))
+    {
+        return Err("lease_ttl");
+    }
     Ok(())
 }
 
@@ -226,12 +254,14 @@ impl WorkloadDesired {
     }
 }
 
-/// What the supervisor saw (ADR 0056 decision 5). `backoff` is the next slice's.
+/// What the supervisor saw (ADR 0056 decision 5). `backoff` (bundle `0.34.0`) is the wait between
+/// a run's end and the next run of its policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum WorkloadState {
     Starting,
     Running,
+    Backoff,
     Stopping,
     Stopped,
     Exited,
@@ -244,6 +274,7 @@ impl WorkloadState {
         match self {
             Self::Starting => "starting",
             Self::Running => "running",
+            Self::Backoff => "backoff",
             Self::Stopping => "stopping",
             Self::Stopped => "stopped",
             Self::Exited => "exited",
@@ -257,6 +288,7 @@ impl WorkloadState {
         [
             Self::Starting,
             Self::Running,
+            Self::Backoff,
             Self::Stopping,
             Self::Stopped,
             Self::Exited,
@@ -282,7 +314,8 @@ pub struct WorkloadObserved {
     pub probed_at: DateTime<Utc>,
 }
 
-/// Why the last run ended (ADR 0056 decision 4). `lease-expired` is the next slice's.
+/// Why the last run ended (ADR 0056 decision 4). `lease-expired` (bundle `0.34.0`) is the
+/// daemon's stop of a workload whose lease ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum WorkloadExitCause {
@@ -292,6 +325,7 @@ pub enum WorkloadExitCause {
     Stop,
     DaemonRestart,
     StartFailed,
+    LeaseExpired,
 }
 
 /// The last end of a run.
@@ -339,6 +373,12 @@ pub struct Workload {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub applied: Option<WorkloadApplied>,
     pub created_at: DateTime<Utc>,
+    /// The lease the deploy named, in milliseconds; absent when it named none (bundle `0.34.0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_ttl: Option<u64>,
+    /// When the lease ends unless renewed; absent without a lease.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_expires_at: Option<DateTime<Utc>>,
 }
 
 /// `GET /v1/workloads`.
@@ -399,14 +439,17 @@ pub struct WorkloadTransition {
     pub refusal: Option<String>,
 }
 
-/// The `workload.*` variants of the closed event union in this slice.
-pub const WORKLOAD_EVENT_TRANSITIONS: [&str; 7] = [
+/// The `workload.*` variants of the closed event union. `workload.backoff` and
+/// `workload.lease-expired` are bundle `0.34.0`'s.
+pub const WORKLOAD_EVENT_TRANSITIONS: [&str; 9] = [
     "workload.deployed",
     "workload.running",
+    "workload.backoff",
     "workload.exited",
     "workload.failed",
     "workload.stopping",
     "workload.stopped",
+    "workload.lease-expired",
     "workload.deleted",
 ];
 

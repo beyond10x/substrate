@@ -15,9 +15,9 @@ pub const API_VERSION: &str = "v1";
 ///
 /// This is the SHA-256 of the inner immutable `bundle.json`, not the outer OCI manifest digest.
 /// Moving either member is an explicit coordinated promotion (Atlas ADR 0019).
-pub const ADVERTISED_CONTRACT_BUNDLE: &str = "substrate-wire/0.33.0";
+pub const ADVERTISED_CONTRACT_BUNDLE: &str = "substrate-wire/0.34.0";
 pub const ADVERTISED_CONTRACT_BUNDLE_SHA256: &str =
-    "47ee3d642620e5b43630f38dbf7f5f30990872250cf4dedbdfced422901a5ac7";
+    "5f3f207a1c1702a59031cd999b52aa52d4ba4a3ca1aca298df915a65acf36dcc";
 pub const MAX_FILE_BYTES: u64 = 1_048_576;
 /// Most characters of `old_text` and `new_text` in a v2 file edit and of `text` in a line-patch
 /// edit: the `maxLength` their input schemas publish, which JSON Schema counts in characters, not
@@ -3141,7 +3141,7 @@ pub const PROCESS_RETAIN_ENDED_COUNT: u64 = 256;
 /// The grace between `SIGTERM` to every cgroup member and `cgroup.kill` on every stop (S3).
 pub const PROCESS_STOP_GRACE_MS: u64 = 10_000;
 
-// The workload family of ADR 0056, first slice (bundle `0.33.0`).
+// The workload family of ADR 0056 (bundles `0.33.0` and `0.34.0`).
 
 /// The capability fact of ADR 0056 decision 1: the exec confinement facts were proved and a
 /// throwaway image-view run succeeded.
@@ -3157,6 +3157,12 @@ pub const WORKLOAD_STOP_GRACE_MS: u64 = PROCESS_STOP_GRACE_MS;
 pub const WORKLOAD_BACKOFF_BASE_MS: u64 = 1_000;
 /// The longest back-off of ADR 0056 decision 5 (W4).
 pub const WORKLOAD_BACKOFF_MAX_MS: u64 = 60_000;
+/// A run at least this long resets the back-off to its first step (ADR 0056 decision 5, bundle
+/// `0.34.0`).
+pub const WORKLOAD_STABLE_MS: u64 = 30_000;
+/// The consecutive ends of a restart policy after which the workload is `failed` and no run
+/// follows (ADR 0056 decision 5, bundle `0.34.0`); a start resets the count.
+pub const MAX_WORKLOAD_CONSECUTIVE_RESTARTS: u32 = 100;
 /// The bytes of one workload's log ring, every run's stdout and stderr (ADR 0056 decision 9).
 pub const MAX_WORKLOAD_LOG_BYTES: u64 = 8 * 1024 * 1024;
 /// The longest line the ring keeps whole; a longer one is kept cut, `truncated`.
@@ -7431,8 +7437,8 @@ mod tests {
         let version = ADVERTISED_CONTRACT_BUNDLE
             .strip_prefix("substrate-wire/")
             .expect("advertised contract prefix");
-        assert_eq!(version, "0.33.0", "the reviewed promotion target moved");
-        let bytes = include_bytes!("../../../contracts/substrate-wire/0.33.0/bundle.json");
+        assert_eq!(version, "0.34.0", "the reviewed promotion target moved");
+        let bytes = include_bytes!("../../../contracts/substrate-wire/0.34.0/bundle.json");
         assert_eq!(
             hex::encode(Sha256::digest(bytes)),
             ADVERTISED_CONTRACT_BUNDLE_SHA256

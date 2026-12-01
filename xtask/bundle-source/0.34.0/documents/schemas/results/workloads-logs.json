@@ -1,0 +1,6 @@
+{
+  "$id": "urn:b10x:substrate-wire:0.34.0:result:workloads-logs",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "workloads-logs operation result",
+  "$ref": "../resource.json#/$defs/workload-logs"
+}

@@ -9,6 +9,30 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
+- Contract bundle `substrate-wire/0.34.0` (ADR 0056, restart by policy and the lease), which the
+  daemon and the Rust SDK advertise. It adds two routes and keeps the 58 routes of `0.33.0`:
+  `workloads.restart` (`POST /v1/workloads/{workload_id}/restart`) stops the workload's run and
+  starts a new one under one operation, and a stop that fails starts nothing;
+  `workloads.lease.renew` (`POST /v1/workloads/{workload_id}/lease/renew`, `{ttl_ms}`) moves the
+  lease's end. `restart` takes `never`, `on-failure` (any end but exit status 0, a signal or a
+  limit included) and `always`; after an end the run waits a back-off of 1000 ms doubling to
+  60000 ms, reset by a run of `WORKLOAD_STABLE_MS` (30000), and the
+  `MAX_WORKLOAD_CONSECUTIVE_RESTARTS` (100)th consecutive end leaves the workload `failed`. A
+  restart by policy is no operation: it writes the state `backoff`, the events `workload.backoff`
+  and `workload.running` and counts `restarts`, and writes no ledger row. A deploy may name
+  `lease_ttl` (1000 to 86400000 ms); unrenewed, the daemon stops the workload as an operation of
+  its own actor, durable before the stop, with the cause `lease-expired` and the event
+  `workload.lease-expired`, and keeps the record. A start or a restart takes a new lease of
+  `lease_ttl`; a lease that ended while no daemon ran ends the workload instead of its relaunch.
+  A renewal of a workload without a live lease is
+  `lease.expired` (409); a restart or renewal of a workload of no or another subject is
+  `workload.not-found` (404), each with a vector. A `never` deploy without `lease_ttl` hashes as on
+  `0.33.0`. `cargo xtask check-bundle 0.34.0` holds the enum, the lease bounds, the routes and
+  their refusals to the wire crate (`xtask/src/bundle/workloads.rs`).
+- The Rust SDK: `WorkloadRestart::OnFailure` and `::Always`, `WorkloadState::Backoff`,
+  `WorkloadExitCause::LeaseExpired`, `WorkloadBuilder::lease`, `lease_ttl` and
+  `lease_expires_at` on `WorkloadObservation`, and the calls `Client::restart_workload` and
+  `Client::renew_workload_lease`.
 - The Rust SDK drives the workload routes of `substrate-wire/0.33.0`. `Client::workload(name)`
   returns a `WorkloadBuilder` that sets every member of the deploy (image digest, `argv`, `cwd`,
   `env`, `restart`, `limits`, labels and apertures) and an operation id; `get_workload`,
@@ -19,7 +43,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   `WorkloadState` and `WorkloadExitCause` are `#[non_exhaustive]`; `WorkloadRestart` has the one
   variant `Never`. `Machine::workload_supervised()` reads the fact.
 - Contract bundle `substrate-wire/0.33.0` (ADR 0056, first slice), which the daemon and the Rust
-  SDK advertise. It adds seven routes and keeps the 51 routes of `0.32.0`. It publishes workloads:
+  SDK advertised before `0.34.0`. It adds seven routes and keeps the 51 routes of `0.32.0`. It publishes workloads:
   a long-lived run of one program from one image, confined exactly as an exec on the host driver
   and supervised by the daemon until it is stopped. The routes are `workloads.deploy`
   (`POST /v1/workloads`), `workloads.list`, `workloads.get`, `workloads.stop`, `workloads.start`,

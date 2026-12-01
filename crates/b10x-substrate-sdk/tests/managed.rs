@@ -6,8 +6,8 @@ use b10x_substrate_sdk::{
     AppliedWritableRoot, Client, ExecMeasurement, ExecutionPolicy, ExpectedFileState,
     FileEditInput, FilePatchInput, ImageState, LinePatchEdit, MAX_WRITABLE_ROOTS, ManagedDaemon,
     MetricsObservation, MetricsResourceKind, PipeFrame, PtyWindow, RefusalClass, SdkError,
-    TextMatchPolicy, WorkloadLimits, WorkloadLogStream, WorkloadObservation, WorkloadState,
-    WritableHostRoot, WritableRoot,
+    TextMatchPolicy, WorkloadLimits, WorkloadLogStream, WorkloadObservation, WorkloadRestart,
+    WorkloadState, WritableHostRoot, WritableRoot,
 };
 
 #[path = "../../../test-support/image_archive.rs"]
@@ -1659,6 +1659,199 @@ async fn delegated_workload_is_driven_from_deploy_to_delete() {
         elapsed < WORKLOAD_FUNCTION_BOUND,
         "the workload cases ran {elapsed:?}, over {WORKLOAD_FUNCTION_BOUND:?}"
     );
+}
+
+/// A managed daemon on the delegated root with an image of the probe program, and the image's
+/// digest; `None` where the lane is absent, its line printed.
+async fn delegated_workload_daemon(
+    case: &str,
+    deployment: &str,
+) -> Option<(tempfile::TempDir, ManagedDaemon, String)> {
+    let Some(cgroup_root) = std::env::var_os("SUBSTRATE_VECTORS_CGROUP_ROOT") else {
+        eprintln!("{case}: absent: SUBSTRATE_VECTORS_CGROUP_ROOT is not set");
+        return None;
+    };
+    let data = unix_socket::tempdir("policy-wl/substrate.sock");
+    let root = data.path().join("policy-wl");
+    let store = data.path().join("images");
+    std::fs::create_dir(&store).expect("the store directory");
+    std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o700))
+        .expect("an owner-private store");
+    let program = match image_archive::image_program(data.path()) {
+        Ok(program) => program,
+        Err(reason) => {
+            eprintln!("{case}: ABSENT ({reason})");
+            return None;
+        }
+    };
+    let managed = ManagedDaemon::builder()
+        .data_dir(&root)
+        .deployment(deployment)
+        .external_binary(daemon_binary())
+        .startup_timeout(readiness::DAEMON_READINESS)
+        .cgroup_root(&cgroup_root)
+        .image_store(&store)
+        .start()
+        .await
+        .expect("delegated managed daemon starts");
+    assert!(managed.client().machine().workload_supervised());
+    let archive = image_archive::ImageTar::default()
+        .directory("bin")
+        .file("bin/probe", 0o755, &program)
+        .gzip();
+    let image = managed
+        .client()
+        .upload_image_archive(&archive)
+        .await
+        .expect("the archive uploads");
+    Some((data, managed, image.digest))
+}
+
+/// Reads the workload `id` every [`WORKLOAD_POLL`] until `holds` is true of it, for at most
+/// `deadline`.
+async fn await_workload_where(
+    client: &Client,
+    id: &str,
+    deadline: Duration,
+    holds: impl Fn(&WorkloadObservation) -> bool,
+) -> WorkloadObservation {
+    let until = tokio::time::Instant::now() + deadline;
+    loop {
+        let workload = client.get_workload(id).await.expect("the workload reads");
+        if holds(&workload) {
+            return workload;
+        }
+        assert!(
+            tokio::time::Instant::now() < until,
+            "{id} within {deadline:?}: {workload:?}"
+        );
+        tokio::time::sleep(WORKLOAD_POLL).await;
+    }
+}
+
+/// Holds a delegated case to the 60 s a test may run, which `cargo test` does not.
+fn within_the_bound(began: std::time::Instant, case: &str) {
+    let elapsed = began.elapsed();
+    assert!(
+        elapsed < WORKLOAD_FUNCTION_BOUND,
+        "{case} ran {elapsed:?}, over {WORKLOAD_FUNCTION_BOUND:?}"
+    );
+}
+
+/// `story:a-workload-restarts-by-policy-and-ends-with-its-lease` § 7 item 1: a workload deployed
+/// with the `on-failure` policy on a program that exits 3 is restarted within 4 s.
+#[tokio::test]
+async fn delegated_workload_restarts_by_its_policy() {
+    const CASE: &str = "sdk workload policy restart delegated";
+    let began = std::time::Instant::now();
+    let Some((_data, mut managed, digest)) =
+        delegated_workload_daemon(CASE, "sdk_workload_policy").await
+    else {
+        return;
+    };
+    let client = managed.client().clone();
+    let deployed = client
+        .workload("sdk-crashing")
+        .image(&digest)
+        .argv(["/bin/probe", "cat", "/absent"])
+        .restart(WorkloadRestart::OnFailure)
+        .limits(WORKLOAD_LIMITS)
+        .deploy()
+        .await
+        .expect("the deploy is answered");
+    assert_eq!(deployed.restart, WorkloadRestart::OnFailure);
+    let restarted =
+        await_workload_where(&client, &deployed.id, Duration::from_secs(4), |workload| {
+            workload.restarts >= 1
+        })
+        .await;
+    assert_eq!(restarted.last_exit.and_then(|exit| exit.code), Some(3));
+    client
+        .stop_workload(&deployed.id, None)
+        .await
+        .expect("the stop is answered");
+    eprintln!("{CASE}: executed");
+    managed.shutdown().await.expect("managed shutdown");
+    within_the_bound(began, CASE);
+}
+
+/// § 7 item 2: the client's restart call raises `restarts` by one.
+#[tokio::test]
+async fn delegated_workload_restart_call_counts_one() {
+    const CASE: &str = "sdk workload restart call delegated";
+    let began = std::time::Instant::now();
+    let Some((_data, mut managed, digest)) =
+        delegated_workload_daemon(CASE, "sdk_workload_restart").await
+    else {
+        return;
+    };
+    let client = managed.client().clone();
+    let deployed = client
+        .workload("sdk-restarted")
+        .image(&digest)
+        .argv(["/bin/probe", "say", "sdk"])
+        .limits(WORKLOAD_LIMITS)
+        .deploy()
+        .await
+        .expect("the deploy is answered");
+    let restarted = client
+        .restart_workload(&deployed.id, None)
+        .await
+        .expect("the restart is answered");
+    assert_eq!(restarted.restarts, deployed.restarts + 1);
+    assert_eq!(restarted.state, Some(WorkloadState::Running));
+    let read = await_workload(&client, &deployed.id, WorkloadState::Running).await;
+    assert_eq!(read.restarts, deployed.restarts + 1);
+    client
+        .stop_workload(&deployed.id, None)
+        .await
+        .expect("the stop is answered");
+    eprintln!("{CASE}: executed");
+    managed.shutdown().await.expect("managed shutdown");
+    within_the_bound(began, CASE);
+}
+
+/// § 7 item 3: a workload deployed with a lease of 2,000 ms and renewed after 1,000 ms still runs
+/// 2,500 ms after its deploy.
+#[tokio::test]
+async fn delegated_workload_lease_renewed_keeps_it_running() {
+    const CASE: &str = "sdk workload lease renewed delegated";
+    let began = std::time::Instant::now();
+    let Some((_data, mut managed, digest)) =
+        delegated_workload_daemon(CASE, "sdk_workload_lease").await
+    else {
+        return;
+    };
+    let client = managed.client().clone();
+    let deployed_at = tokio::time::Instant::now();
+    let deployed = client
+        .workload("sdk-leased")
+        .image(&digest)
+        .argv(["/bin/probe", "say", "sdk"])
+        .limits(WORKLOAD_LIMITS)
+        .lease(Duration::from_secs(2))
+        .deploy()
+        .await
+        .expect("the deploy is answered");
+    assert_eq!(deployed.lease_ttl, Some(Duration::from_secs(2)));
+    tokio::time::sleep_until(deployed_at + Duration::from_secs(1)).await;
+    client
+        .renew_workload_lease(&deployed.id, Duration::from_secs(2), None)
+        .await
+        .expect("the renewal is answered");
+    tokio::time::sleep_until(deployed_at + Duration::from_millis(2_500)).await;
+    let read = client
+        .get_workload(&deployed.id)
+        .await
+        .expect("the workload reads");
+    assert_eq!(read.state, Some(WorkloadState::Running), "{read:?}");
+    client
+        .stop_workload(&deployed.id, None)
+        .await
+        .expect("the stop is answered");
+    eprintln!("{CASE}: executed");
+    managed.shutdown().await.expect("managed shutdown");
+    within_the_bound(began, CASE);
 }
 
 /// Adversary pass on the SDK and CLI review of 0.24.0 (`tests/adversary_review_0_24/mod.rs`).

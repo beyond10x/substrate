@@ -1,0 +1,62 @@
+{
+  "$id": "urn:b10x:substrate-wire:0.34.0:input:images-chunk",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Appends one chunk of a blob of the image (ADR 0055 decision 2, ADR 0059 decision 3). blob names the blob by its sha256; absent, or the record's own digest, it is the archive or the manifest. offset must equal the bytes that blob received, else image.chunk-out-of-order; a chunk past the declared size of every blob summed is image.size-mismatch. An archive is one blob, and an OCI image at most MAX_IMAGE_BLOBS (130): a chunk that would open one more is image.layers-exceeded at blob, before any byte. A retried chunk replays by its operation id.",
+  "properties": {
+    "blob": {
+      "$ref": "../common.json#/$defs/image-digest",
+      "description": "The blob this chunk belongs to, by the sha256 of its bytes: the config or a layer an oci manifest names. Absent, or the record's digest, the chunk is of the record's own bytes."
+    },
+    "content": {
+      "contentEncoding": "base64",
+      "description": "Standard base64 of 1 to MAX_IMAGE_CHUNK_BYTES bytes.",
+      "maxLength": 1398104,
+      "minLength": 4,
+      "type": "string"
+    },
+    "offset": {
+      "maximum": 104857600,
+      "minimum": 0,
+      "type": "integer"
+    }
+  },
+  "required": [
+    "offset",
+    "content"
+  ],
+  "title": "images-chunk operation input",
+  "type": "object",
+  "x-b10x-refusals": [
+    {
+      "class": "refused",
+      "code": "image.digest-invalid",
+      "status": 422
+    },
+    {
+      "class": "unserved",
+      "code": "image.archive-unserved",
+      "status": 501
+    },
+    {
+      "class": "refused",
+      "code": "image.not-found",
+      "status": 404
+    },
+    {
+      "class": "conflict",
+      "code": "image.chunk-out-of-order",
+      "status": 409
+    },
+    {
+      "class": "refused",
+      "code": "image.size-mismatch",
+      "status": 422
+    },
+    {
+      "class": "refused",
+      "code": "image.layers-exceeded",
+      "status": 422
+    }
+  ]
+}

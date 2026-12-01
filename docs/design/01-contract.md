@@ -222,9 +222,13 @@ start, delete and logs under the `exec` scope, on an image the subject uploaded 
 {digest}`), with `argv`, `cwd`, a plain `env`, `restart: never` alone, `limits` (`processes`,
 `memory_bytes`, `cpu_millicores`, no timeout) and at most one of `aperture` and `apertures`. The
 run is confined exactly as an exec. A workload does not survive its daemon: after a restart each
-running one is relaunched as a new run once every cgroup of it is gone. Not served yet: replace,
-the restart route, the log stream, the other restart policies, `lease_ttl`, `secret_slots`,
-mounts and endpoints.
+running one is relaunched as a new run once every cgroup of it is gone. Bundle `0.34.0` adds the
+policies `on-failure` and `always` (a back-off of `WORKLOAD_BACKOFF_BASE_MS` doubling to
+`WORKLOAD_BACKOFF_MAX_MS`, reset by a run of `WORKLOAD_STABLE_MS`, and `failed` after
+`MAX_WORKLOAD_CONSECUTIVE_RESTARTS` consecutive ends), the restart route (a stop, then a new run,
+under one operation), and `lease_ttl` with `workloads.lease.renew`: an unrenewed lease ends in a
+stop by the daemon, recorded as its own operation. Not served yet: replace, the log stream,
+`secret_slots`, mounts and endpoints.
 
 ### 3.4 Image — build, pull, push
 
@@ -396,7 +400,7 @@ One contract, three drivers. Cells are v1 intent; ✗ answers `unserved` and is 
 | Workspace (git materialize, guarded files, snapshot) | ✓ (substrate-owned confined tree) | ✓ (host tree, bind-mounted) | PVC + init container |
 | Exec: run / background | ✓ processes, bwrap profiles | ✓ container per exec | pod / `exec` |
 | Exec: interactive session | ✓ PTY | ✓ `exec -it` equivalent | `kubectl exec` equivalent |
-| Workload | ✓ from an uploaded image, `restart: never` (ADR 0056, bundle `0.33.0`) | ✓ `--restart` policies | Deployment |
+| Workload | ✓ from an uploaded image, `restart` policies and a lease (ADR 0056, bundles `0.33.0` and `0.34.0`) | ✓ `--restart` policies | Deployment |
 | Image: build / pull / push | ✗ | ✓ (`build.confined: false`) | kaniko/buildkit (confined) |
 | Volume | ✓ directories | ✓ docker volumes | PVC |
 | Endpoint: loopback / lan / tunnel | ✓ / config-gated / ✓ | ✓ / config-gated / ✓ | Service / config-gated / port-forward |

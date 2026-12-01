@@ -43,7 +43,20 @@ Each is a claim that can be checked. Breaking one is a design change, not a refa
 5. **Operations are durable before driver dispatch**
    (`adr/0005-operations-are-durable-before-driver-dispatch.md`).
 6. **Every released contract bundle directory is immutable.** `contracts/substrate-wire/0.1.0`
-   through `0.33.0` exist; `0.33.0` adds seven routes and publishes ADR 0056's first slice of
+   through `0.34.0` exist; `0.34.0` adds two routes and publishes ADR 0056's restart by policy and
+   lease: `workloads.restart` (a stop, then a new run, under one operation) and
+   `workloads.lease.renew` under the hosted `exec` scope; the `restart` enum `never`,
+   `on-failure` and `always`; `lease_ttl` on a deploy within `MIN_LEASE_TTL_MS` and
+   `MAX_LEASE_TTL_MS`, and `lease_ttl` and `lease_expires_at` on the record; the state `backoff`,
+   the cause `lease-expired` and the events `workload.backoff` and `workload.lease-expired`; and a
+   not-found vector for each new route. A restart by policy is no operation; a lease that ends is a
+   `workloads.stop` operation of the daemon's own actor. The enum, the lease bounds, the routes,
+   their refusals and vectors are held to the wire crate by `cargo xtask check-bundle 0.34.0`
+   (`xtask/src/bundle/workloads.rs`), and bind every later bundle; `0.34.0` alone must state its
+   predecessor `0.33.0`, its route counts and `WORKLOAD_STABLE_MS` and
+   `MAX_WORKLOAD_CONSECUTIVE_RESTARTS` in its changes. A `never` deploy without `lease_ttl` hashes
+   as on `0.33.0`;
+   `0.33.0` adds seven routes and publishes ADR 0056's first slice of
    supervised workloads on the host driver: `workloads.deploy`, `workloads.list`,
    `workloads.get`, `workloads.stop`, `workloads.start`, `workloads.delete` and `workloads.logs`
    under `/v1/workloads`, all under the hosted `exec` scope; a spec of `name`, `image: {digest}`,

@@ -774,7 +774,9 @@ echo "delegated-lane: shipped daemon ${daemon_bin}"
 # Required by its line: a writable-root or working-directory case that reported itself absent
 # would exit 0 too. The workload cases (ADR 0056) are one function on one daemon; `cargo test`
 # kills nothing, so it asserts its own elapsed time under 60 s and prints
-# `sdk workload elapsed <ms>`, which is required here too.
+# `sdk workload elapsed <ms>`, which is required here too. The restart policy, the restart call
+# and the lease renewal (bundle 0.34.0) are a function each, each asserting its own elapsed time
+# under 60 s before it returns.
 SUBSTRATE_TEST_DAEMON="${daemon_bin}" require_executed -p b10x-substrate-sdk managed \
   'sdk writable root delegated: executed' \
   'sdk workdir delegated: executed' \
@@ -783,7 +785,10 @@ SUBSTRATE_TEST_DAEMON="${daemon_bin}" require_executed -p b10x-substrate-sdk man
   'sdk workload supervised delegated: executed' \
   'sdk workload deploy replay delegated: executed' \
   'sdk workload start list get delegated: executed' \
-  'sdk workload elapsed '
+  'sdk workload elapsed ' \
+  'sdk workload policy restart delegated: executed' \
+  'sdk workload restart call delegated: executed' \
+  'sdk workload lease renewed delegated: executed'
 
 # The CLI's retried `session signal` signals a live session, retires it and signals again under
 # the same operation id. Its retried `exec run` runs a program, destroys the workspace, runs
@@ -858,6 +863,9 @@ cargo test -p b10x-substrate-daemon --test processes --locked -- --nocapture --t
 # daemon and starts a second on the same state. Each delegated case prints its own `executed`
 # line; `cargo test` kills nothing, so the function asserts its own elapsed time under 60 s and
 # prints `runtime workloads elapsed <ms>`, which is required here too.
+# `runtime_clean_room_restarts_workloads_by_policy` (bundle 0.34.0) runs the restart policies, the
+# restart route and the lease on one daemon of its own, and prints
+# `runtime workloads policy elapsed <ms>` the same way.
 vectors_log="$(cargo test -p b10x-substrate-daemon --test runtime_vectors \
   -- --nocapture "$@" 2>&1)" || { printf '%s\n' "${vectors_log}" >&2; exit 1; }
 printf '%s\n' "${vectors_log}"
@@ -951,7 +959,26 @@ for line in \
   'runtime workloads restart leaves a stopped workload: executed' \
   'runtime workloads restart counts no stopped workload: executed' \
   'runtime workloads restart leaves no cgroup of a stopped workload: executed' \
-  'runtime workloads elapsed '; do
+  'runtime workloads elapsed ' \
+  'runtime workloads on-failure restarts: executed' \
+  'runtime workloads on-failure last exit: executed' \
+  'runtime workloads backoff event: executed' \
+  'runtime workloads on-failure exit 0 ends: executed' \
+  'runtime workloads on-failure stop: executed' \
+  'runtime workloads always restarts after exit 0: executed' \
+  'runtime workloads always stop: executed' \
+  'runtime workloads restart route: executed' \
+  'runtime workloads restart route counts: executed' \
+  'runtime workloads lease expires: executed' \
+  'runtime workloads lease cause: executed' \
+  'runtime workloads lease event: executed' \
+  'runtime workloads lease leaves no cgroup: executed' \
+  'runtime workloads lease keeps the record: executed' \
+  'runtime workloads lease renewed: executed' \
+  'runtime workloads on-failure exit 0 not restarted: executed' \
+  'runtime workloads on-failure stop is not a failure: executed' \
+  'runtime workloads always stays stopped: executed' \
+  'runtime workloads policy elapsed '; do
   if ! grep -qF "${line}" <<<"${vectors_log}"; then
     echo "delegated-lane: runtime_vectors did not print '${line}'" >&2
     exit 1

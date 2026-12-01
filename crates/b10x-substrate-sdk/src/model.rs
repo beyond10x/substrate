@@ -988,8 +988,9 @@ impl<'de> Deserialize<'de> for LinkedChildConfig {
     }
 }
 
-/// The restart policy of a workload (ADR 0056 decision 2). Bundle `0.33.0` serves `Never` alone;
-/// a later bundle adds variants, so a match on it keeps a wildcard arm.
+/// The restart policy of a workload (ADR 0056 decision 2). Bundle `0.33.0` served `Never` alone;
+/// bundle `0.34.0` adds `OnFailure` and `Always`. A later bundle may add variants, so a match on
+/// it keeps a wildcard arm.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 #[non_exhaustive]
@@ -997,12 +998,19 @@ pub enum WorkloadRestart {
     /// The run is not started again when it ends.
     #[default]
     Never,
+    /// A run that ends other than with exit status 0 (a signal, a limit, another status) is
+    /// started again after a back-off.
+    OnFailure,
+    /// Every run that ends is started again after a back-off, until a stop.
+    Always,
 }
 
 impl From<WorkloadRestart> for substrate_wire::WorkloadRestart {
     fn from(value: WorkloadRestart) -> Self {
         match value {
             WorkloadRestart::Never => Self::Never,
+            WorkloadRestart::OnFailure => Self::OnFailure,
+            WorkloadRestart::Always => Self::Always,
         }
     }
 }
@@ -1011,6 +1019,8 @@ impl From<substrate_wire::WorkloadRestart> for WorkloadRestart {
     fn from(value: substrate_wire::WorkloadRestart) -> Self {
         match value {
             substrate_wire::WorkloadRestart::Never => Self::Never,
+            substrate_wire::WorkloadRestart::OnFailure => Self::OnFailure,
+            substrate_wire::WorkloadRestart::Always => Self::Always,
         }
     }
 }
@@ -1022,6 +1032,8 @@ impl From<substrate_wire::WorkloadRestart> for WorkloadRestart {
 pub enum WorkloadState {
     Starting,
     Running,
+    /// The run ended and the restart policy starts the next after a back-off (bundle `0.34.0`).
+    Backoff,
     Stopping,
     Stopped,
     Exited,
@@ -1033,6 +1045,7 @@ impl From<substrate_wire::WorkloadState> for WorkloadState {
         match value {
             substrate_wire::WorkloadState::Starting => Self::Starting,
             substrate_wire::WorkloadState::Running => Self::Running,
+            substrate_wire::WorkloadState::Backoff => Self::Backoff,
             substrate_wire::WorkloadState::Stopping => Self::Stopping,
             substrate_wire::WorkloadState::Stopped => Self::Stopped,
             substrate_wire::WorkloadState::Exited => Self::Exited,
@@ -1052,6 +1065,8 @@ pub enum WorkloadExitCause {
     Stop,
     DaemonRestart,
     StartFailed,
+    /// The daemon stopped the workload because its lease ended (bundle `0.34.0`).
+    LeaseExpired,
 }
 
 impl From<substrate_wire::WorkloadExitCause> for WorkloadExitCause {
@@ -1063,6 +1078,7 @@ impl From<substrate_wire::WorkloadExitCause> for WorkloadExitCause {
             substrate_wire::WorkloadExitCause::Stop => Self::Stop,
             substrate_wire::WorkloadExitCause::DaemonRestart => Self::DaemonRestart,
             substrate_wire::WorkloadExitCause::StartFailed => Self::StartFailed,
+            substrate_wire::WorkloadExitCause::LeaseExpired => Self::LeaseExpired,
         }
     }
 }
@@ -1111,6 +1127,10 @@ pub struct WorkloadObservation {
     pub last_exit: Option<WorkloadExit>,
     pub applied: Option<substrate_wire::WorkloadApplied>,
     pub created_at: DateTime<Utc>,
+    /// The lease the deploy named; `None` when it named none (bundle `0.34.0`).
+    pub lease_ttl: Option<std::time::Duration>,
+    /// When the lease ends unless renewed; `None` without a lease.
+    pub lease_expires_at: Option<DateTime<Utc>>,
 }
 
 impl From<substrate_wire::Workload> for WorkloadObservation {
@@ -1132,6 +1152,8 @@ impl From<substrate_wire::Workload> for WorkloadObservation {
             last_exit: value.last_exit.map(Into::into),
             applied: value.applied,
             created_at: value.created_at,
+            lease_ttl: value.lease_ttl.map(std::time::Duration::from_millis),
+            lease_expires_at: value.lease_expires_at,
         }
     }
 }
@@ -1143,8 +1165,8 @@ impl From<substrate_wire::Workload> for WorkloadObservation {
 pub struct WorkloadEvent {
     pub sequence: u64,
     pub workload: String,
-    /// `workload.deployed`, `.running`, `.exited`, `.failed`, `.stopping`, `.stopped` or
-    /// `.deleted` in bundle `0.33.0`.
+    /// `workload.deployed`, `.running`, `.backoff`, `.exited`, `.failed`, `.stopping`,
+    /// `.stopped`, `.lease-expired` or `.deleted` in bundle `0.34.0`.
     pub transition: String,
     pub observed_at: DateTime<Utc>,
     pub operation_id: Option<String>,

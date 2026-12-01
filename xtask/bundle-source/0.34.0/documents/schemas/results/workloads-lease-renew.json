@@ -1,0 +1,6 @@
+{
+  "$id": "urn:b10x:substrate-wire:0.34.0:result:workloads-lease-renew",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "workloads-lease-renew operation result",
+  "$ref": "../resource.json#/$defs/workload"
+}

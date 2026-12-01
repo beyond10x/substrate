@@ -1,0 +1,72 @@
+{
+  "$id": "urn:b10x:substrate-wire:0.34.0:input:images-complete",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Completes a receiving record (ADR 0055 decisions 3 and 4, ADR 0059 decisions 2 to 4): the received size and the digest are compared before anything is parsed, then the archive is unpacked, or the manifest is parsed, each blob it names is compared with its descriptor (its size, then its digest) and the layers are applied in manifest order into one tree, and the record answers available. A digest mismatch, a size mismatch of one blob or a refused image removes the record and its bytes; once the tree is published no blob stays.",
+  "properties": {},
+  "required": [],
+  "title": "images-complete operation input",
+  "type": "object",
+  "x-b10x-refusals": [
+    {
+      "class": "refused",
+      "code": "image.digest-invalid",
+      "status": 422
+    },
+    {
+      "class": "unserved",
+      "code": "image.archive-unserved",
+      "status": 501
+    },
+    {
+      "class": "refused",
+      "code": "image.not-found",
+      "status": 404
+    },
+    {
+      "class": "refused",
+      "code": "image.size-mismatch",
+      "status": 422
+    },
+    {
+      "class": "refused",
+      "code": "image.digest-mismatch",
+      "status": 422
+    },
+    {
+      "class": "refused",
+      "code": "image.index-unserved",
+      "status": 422
+    },
+    {
+      "class": "refused",
+      "code": "image.layers-exceeded",
+      "status": 422
+    },
+    {
+      "class": "refused",
+      "code": "image.layer-media-type-unserved",
+      "status": 422
+    },
+    {
+      "class": "refused",
+      "code": "image.archive-invalid",
+      "status": 422
+    },
+    {
+      "class": "refused",
+      "code": "image.entry-refused",
+      "status": 422
+    },
+    {
+      "class": "exhausted",
+      "code": "image.archive-limit",
+      "status": 429
+    },
+    {
+      "class": "exhausted",
+      "code": "image.store-full",
+      "status": 429
+    }
+  ]
+}

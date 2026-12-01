@@ -1,0 +1,22 @@
+{
+  "$id": "urn:b10x:substrate-wire:0.34.0:input:workloads-delete",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Deletes the workload with its ring and its image hold (ADR 0056 decision 5, W8): allowed at rest with no cgroup of it left.",
+  "properties": {},
+  "required": [],
+  "title": "workloads-delete operation input",
+  "type": "object",
+  "x-b10x-refusals": [
+    {
+      "class": "refused",
+      "code": "workload.not-found",
+      "status": 404
+    },
+    {
+      "class": "conflict",
+      "code": "workload.not-stopped",
+      "status": 409
+    }
+  ]
+}
