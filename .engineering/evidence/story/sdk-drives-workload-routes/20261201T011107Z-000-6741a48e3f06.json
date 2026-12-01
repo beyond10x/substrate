@@ -1,0 +1,13 @@
+{
+  "at": "2026-12-01T01:11:07Z",
+  "actor": "human:operator",
+  "artifact": "story:sdk-drives-workload-routes",
+  "kind": "story",
+  "revision": 9,
+  "change": {
+    "change": "evidence",
+    "kind": "test_result",
+    "source": "CI on substrate#323, merged 10b5607e5c0769962a870b61a06f0a3b5d75ef8a; main Gate run 46548803670 success",
+    "reference": "https://github.com/beyond10x/substrate/actions/runs/46548803670"
+  }
+}
