@@ -2065,6 +2065,18 @@ pub(super) fn driver_failure(
     failure_detail(status, request_id, detail)
 }
 
+/// The status and the durable detail of a driver error that ends `operation`, its `retriable`
+/// read from the per-code table: what [`finish_driver_error`] records, for a caller that records
+/// it without an `App` (a lease expiry's stop, run off the round).
+pub(super) fn driver_error_detail(
+    operation: &str,
+    error: &DriverError,
+) -> (StatusCode, ErrorDetail) {
+    let (status, mut detail) = driver_detail(Some(operation), error);
+    detail.retriable = substrate_wire::session_refusal_is_retriable(&detail.code);
+    (status, detail)
+}
+
 pub(super) fn driver_detail(
     operation: Option<&str>,
     error: &DriverError,

@@ -43,7 +43,17 @@ Each is a claim that can be checked. Breaking one is a design change, not a refa
 5. **Operations are durable before driver dispatch**
    (`adr/0005-operations-are-durable-before-driver-dispatch.md`).
 6. **Every released contract bundle directory is immutable.** `contracts/substrate-wire/0.1.0`
-   through `0.34.0` exist; `0.34.0` adds two routes and publishes ADR 0056's restart by policy and
+   through `0.35.0` exist; `0.35.0` adds no route and publishes ADR 0059 decisions 5 and 6: an
+   optional `user: {uid, gid}` on a deploy, each id within `MAX_WORKLOAD_USER_ID`, mapped as one id
+   to the daemon's own; an optional `stop: {signal, grace_ms}`, the signal one of six
+   (`WorkloadStopSignal::ALL`), the grace within `MAX_WORKLOAD_STOP_GRACE_MS`, delivered on every
+   stop to each member of the run's cgroup but the bubblewrap leader; both on the applied record;
+   and a `request.schema-invalid` vector for each bound. The bounds, the signals, the applied
+   members and the vectors are held to the wire crate by `cargo xtask check-bundle 0.35.0`, and
+   bind every later bundle; `0.35.0` alone must state its predecessor `0.34.0`, its route counts,
+   the bounds and the six signals in its changes. A deploy without `user` and `stop` hashes as on
+   `0.34.0`;
+   `0.34.0` adds two routes and publishes ADR 0056's restart by policy and
    lease: `workloads.restart` (a stop, then a new run, under one operation) and
    `workloads.lease.renew` under the hosted `exec` scope; the `restart` enum `never`,
    `on-failure` and `always`; `lease_ttl` on a deploy within `MIN_LEASE_TTL_MS` and

@@ -913,6 +913,9 @@ fn check_additions(version: &str, released: &Tree, failures: &mut Vec<String>) {
     if workloads::binds_policy(version) {
         workloads::check_policy_introduction(released, failures);
     }
+    if workloads::binds_stop(version) {
+        workloads::check_stop_introduction(released, failures);
+    }
     if oci_images::binds(version) {
         oci_images::check_introduction(released, failures);
         return;
@@ -6013,7 +6016,7 @@ mod tests {
                 .unwrap_or_else(|error| panic!("{}: {error}", bundle.display()));
             checked += 1;
         }
-        assert_eq!(checked, 34, "every released bundle must be checked");
+        assert_eq!(checked, 35, "every released bundle must be checked");
     }
 
     /// Class, the other half: if a parameter's name is not a discriminator, then renaming one is

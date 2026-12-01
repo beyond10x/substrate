@@ -2472,17 +2472,24 @@ async fn serve_ops(listener: TcpListener, operations: Arc<Operations>) {
     }
 }
 
-/// The daemon's two maintenance tasks: the lease sweeper and the containment step.
+/// The daemon's maintenance tasks: the lease sweeper, the containment step and the workload
+/// expiry step.
 ///
 /// They are separate tasks so a driver that hangs on a containment kill stalls no other
 /// maintenance duty, and they have one owner so every shutdown path that stops one stops the
-/// other. Each of the three listener exits calls [`MaintenanceTasks::abort`]; dropping the value
-/// aborts both on any other exit, an early `?` included. An attempt in flight when the daemon
+/// others. Each of the three listener exits calls [`MaintenanceTasks::abort`]; dropping the value
+/// aborts them on any other exit, an early `?` included. An attempt in flight when the daemon
 /// stops is cancelled with its task, and `reconcile_after_restart` answers for its exec on the next
 /// start, as it does for any exec live across a restart.
+///
+/// The expiry step runs each lease expiry's driver stop the sweeper queued as a task of its own
+/// set, so a stop that waits its spec's grace holds up neither the sweeper nor another stop; the
+/// set is dropped, and every stop in it aborted, with the step. A stop cut off so leaves its
+/// workload `stopping`, which a later round ends as the lease's.
 struct MaintenanceTasks {
     lease_sweeper: tokio::task::JoinHandle<()>,
     containment: tokio::task::JoinHandle<()>,
+    workload_expiries: tokio::task::JoinHandle<()>,
 }
 
 impl MaintenanceTasks {
@@ -2520,22 +2527,39 @@ impl MaintenanceTasks {
                     .maintenance_round(MaintenanceTask::Containment, started.elapsed());
             }
         });
+        let expiry_app = Arc::clone(app);
+        let workload_expiries = tokio::spawn(async move {
+            let mut stops = tokio::task::JoinSet::new();
+            loop {
+                tokio::select! {
+                    queued = expiry_app.next_workload_expiries() => {
+                        for stop in queued {
+                            stops.spawn(stop);
+                        }
+                    }
+                    Some(_) = stops.join_next(), if !stops.is_empty() => {}
+                }
+            }
+        });
         Self {
             lease_sweeper,
             containment,
+            workload_expiries,
         }
     }
 
     fn abort(&self) {
         self.lease_sweeper.abort();
         self.containment.abort();
+        self.workload_expiries.abort();
     }
 
-    /// What liveness watches: whether either task has ended.
+    /// What liveness watches: whether any task has ended.
     fn handles(&self) -> Vec<tokio::task::AbortHandle> {
         vec![
             self.lease_sweeper.abort_handle(),
             self.containment.abort_handle(),
+            self.workload_expiries.abort_handle(),
         ]
     }
 }
@@ -2851,6 +2875,7 @@ mod tests {
         MaintenanceTasks {
             lease_sweeper: tokio::spawn(std::future::pending::<()>()),
             containment: tokio::spawn(std::future::pending::<()>()),
+            workload_expiries: tokio::spawn(std::future::pending::<()>()),
         }
     }
 

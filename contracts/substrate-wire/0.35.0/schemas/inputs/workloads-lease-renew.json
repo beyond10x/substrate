@@ -1,0 +1,30 @@
+{
+  "$id": "urn:b10x:substrate-wire:0.35.0:input:workloads-lease-renew",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Renews the lease of a workload (ADR 0056 decision 7, bundle 0.35.0): lease_expires_at becomes ttl_ms from now. A workload whose lease ended, that holds none, or that is stopped is lease.expired.",
+  "properties": {
+    "ttl_ms": {
+      "maximum": 86400000,
+      "minimum": 1000,
+      "type": "integer"
+    }
+  },
+  "required": [
+    "ttl_ms"
+  ],
+  "title": "workloads-lease-renew operation input",
+  "type": "object",
+  "x-b10x-refusals": [
+    {
+      "class": "refused",
+      "code": "workload.not-found",
+      "status": 404
+    },
+    {
+      "class": "conflict",
+      "code": "lease.expired",
+      "status": 409
+    }
+  ]
+}

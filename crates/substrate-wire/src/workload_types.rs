@@ -1,10 +1,11 @@
-//! The workload family of ADR 0056 (bundles `0.33.0` and `0.34.0`): a long-lived, confined run of
+//! The workload family of ADR 0056 (bundles `0.33.0` to `0.35.0`): a long-lived, confined run of
 //! one program from one image, supervised by the daemon on the host driver. Written by hand: no
 //! ESS projection declares it.
 //!
 //! Bundle `0.33.0` served `restart: "never"` alone and no `lease_ttl`; bundle `0.34.0` adds the
 //! policies `on-failure` and `always`, the back-off state, the lease and the restart and renewal
-//! routes.
+//! routes; bundle `0.35.0` adds the user a run is mapped to and the signal and grace that stop it
+//! (ADR 0059 decisions 5 and 6).
 
 use std::collections::BTreeMap;
 
@@ -13,9 +14,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     AppliedNetwork, ErrorClass, ImageRef, Labels, MAX_EGRESS_APERTURES, MAX_WORKLOAD_ID_CHARS,
-    WORKLOAD_BACKOFF_BASE_MS, WORKLOAD_BACKOFF_MAX_MS, WORKLOAD_CPU_OVER_CEILING,
-    WORKLOAD_ID_PREFIX, WORKLOAD_LIMIT, WORKLOAD_NAME_TAKEN, WORKLOAD_NOT_FOUND,
-    WORKLOAD_NOT_STOPPED, WORKLOAD_UNSERVED,
+    MAX_WORKLOAD_STOP_GRACE_MS, WORKLOAD_BACKOFF_BASE_MS, WORKLOAD_BACKOFF_MAX_MS,
+    WORKLOAD_CPU_OVER_CEILING, WORKLOAD_ID_PREFIX, WORKLOAD_LIMIT, WORKLOAD_NAME_TAKEN,
+    WORKLOAD_NOT_FOUND, WORKLOAD_NOT_STOPPED, WORKLOAD_STOP_GRACE_MS, WORKLOAD_UNSERVED,
 };
 
 /// The most bytes of a workload name, which matches `^[a-z0-9][a-z0-9-]*$`.
@@ -65,6 +66,124 @@ pub struct WorkloadLimits {
     pub cpu_millicores: u64,
 }
 
+/// The highest uid or gid a workload may name: `i32::MAX`. Bubblewrap reads `--uid` and `--gid`
+/// as a signed int and refuses a larger id, so no run of one could start.
+pub const MAX_WORKLOAD_USER_ID: u32 = 2_147_483_647;
+
+/// A member that may be absent but is never `null`: the closed schema states each such member as
+/// its own type, and `null` is none of them. Absent, the member takes its `default`.
+fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
+/// The one uid and one gid a run sees (ADR 0059 decision 5, bundle `0.35.0`), each mapped to the
+/// daemon's own in one line of length 1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkloadUser {
+    pub uid: u32,
+    pub gid: u32,
+}
+
+/// The signal a stop of a workload delivers (ADR 0056 decision 5, bundle `0.35.0`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum WorkloadStopSignal {
+    #[serde(rename = "SIGTERM")]
+    Term,
+    #[serde(rename = "SIGINT")]
+    Int,
+    #[serde(rename = "SIGQUIT")]
+    Quit,
+    #[serde(rename = "SIGHUP")]
+    Hup,
+    #[serde(rename = "SIGUSR1")]
+    Usr1,
+    #[serde(rename = "SIGUSR2")]
+    Usr2,
+}
+
+impl WorkloadStopSignal {
+    /// The six signals a stop may name, in the bundle's order.
+    pub const ALL: [Self; 6] = [
+        Self::Term,
+        Self::Int,
+        Self::Quit,
+        Self::Hup,
+        Self::Usr1,
+        Self::Usr2,
+    ];
+
+    /// The signal's name on the wire.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Term => "SIGTERM",
+            Self::Int => "SIGINT",
+            Self::Quit => "SIGQUIT",
+            Self::Hup => "SIGHUP",
+            Self::Usr1 => "SIGUSR1",
+            Self::Usr2 => "SIGUSR2",
+        }
+    }
+
+    /// The signal's number on Linux.
+    #[must_use]
+    pub const fn number(self) -> i32 {
+        match self {
+            Self::Term => 15,
+            Self::Int => 2,
+            Self::Quit => 3,
+            Self::Hup => 1,
+            Self::Usr1 => 10,
+            Self::Usr2 => 12,
+        }
+    }
+}
+
+/// A deploy's `stop` (bundle `0.35.0`): each member optional, a default in its place.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkloadStopSpec {
+    /// The signal of every stop; `SIGTERM` when absent.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub signal: Option<WorkloadStopSignal>,
+    /// How long a stop waits for the run's cgroup to empty before `cgroup.kill`, at most
+    /// [`MAX_WORKLOAD_STOP_GRACE_MS`]; [`WORKLOAD_STOP_GRACE_MS`] when absent.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub grace_ms: Option<u64>,
+}
+
+/// The stop a run is given (ADR 0056 decision 5): the signal to every member of the run's cgroup
+/// but the bubblewrap leader, then up to `grace_ms` for the cgroup to empty, then `cgroup.kill`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkloadStop {
+    pub signal: WorkloadStopSignal,
+    pub grace_ms: u64,
+}
+
+impl Default for WorkloadStop {
+    /// `SIGTERM` and [`WORKLOAD_STOP_GRACE_MS`], what a spec without `stop` is stopped by.
+    fn default() -> Self {
+        Self {
+            signal: WorkloadStopSignal::Term,
+            grace_ms: WORKLOAD_STOP_GRACE_MS,
+        }
+    }
+}
+
 /// `workloads.deploy`'s input (ADR 0056 decision 2, first slice).
 ///
 /// `env` is declared non-secret and is kept in the `workloads` table, because a relaunch after a
@@ -93,6 +212,21 @@ pub struct WorkloadDeployInput {
     /// lease ends. Absent, the workload holds no lease, and the request hashes as on `0.33.0`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lease_ttl: Option<u64>,
+    /// The one uid and gid every run is mapped to (bundle `0.35.0`); absent, the daemon's own.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub user: Option<WorkloadUser>,
+    /// The signal and the grace of every stop (bundle `0.35.0`); absent, `SIGTERM` and
+    /// [`WORKLOAD_STOP_GRACE_MS`]. Without `user` and `stop` the request hashes as on `0.34.0`.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub stop: Option<WorkloadStopSpec>,
 }
 
 impl WorkloadDeployInput {
@@ -100,6 +234,16 @@ impl WorkloadDeployInput {
     #[must_use]
     pub fn cwd_or_root(&self) -> &str {
         self.cwd.as_deref().unwrap_or("/")
+    }
+
+    /// The stop every stop of the workload takes: the spec's members, a default for each absent.
+    #[must_use]
+    pub fn stop_or_default(&self) -> WorkloadStop {
+        let default = WorkloadStop::default();
+        self.stop.map_or(default, |stop| WorkloadStop {
+            signal: stop.signal.unwrap_or(default.signal),
+            grace_ms: stop.grace_ms.unwrap_or(default.grace_ms),
+        })
     }
 
     /// The apertures the deploy selects, in its order.
@@ -211,6 +355,21 @@ pub fn validate_workload_deploy(input: &WorkloadDeployInput) -> Result<(), &'sta
         .is_some_and(|ttl| !(crate::MIN_LEASE_TTL_MS..=crate::MAX_LEASE_TTL_MS).contains(&ttl))
     {
         return Err("lease_ttl");
+    }
+    if let Some(user) = input.user {
+        if user.uid > MAX_WORKLOAD_USER_ID {
+            return Err("user.uid");
+        }
+        if user.gid > MAX_WORKLOAD_USER_ID {
+            return Err("user.gid");
+        }
+    }
+    if input
+        .stop
+        .and_then(|stop| stop.grace_ms)
+        .is_some_and(|grace| grace > MAX_WORKLOAD_STOP_GRACE_MS)
+    {
+        return Err("stop.grace_ms");
     }
     Ok(())
 }
@@ -341,7 +500,9 @@ pub struct WorkloadLastExit {
 }
 
 /// What a run was given (design 01 § 9: asked and applied): the image the run is bound on, its
-/// run counter, its cgroup beneath the configured root and its network.
+/// run counter, its cgroup beneath the configured root and its network, and from bundle `0.35.0`
+/// the user it is mapped to and the stop that ends it. A run started before `0.35.0` states
+/// neither.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkloadApplied {
@@ -350,6 +511,10 @@ pub struct WorkloadApplied {
     pub cgroup: String,
     pub network: AppliedNetwork,
     pub capability_snapshot: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<WorkloadUser>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop: Option<WorkloadStop>,
 }
 
 /// A workload record (ADR 0056 decision 4): the spec without `env`, and the status.

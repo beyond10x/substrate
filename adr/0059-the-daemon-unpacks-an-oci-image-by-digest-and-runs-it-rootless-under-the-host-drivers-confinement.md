@@ -77,6 +77,12 @@ members, capability facts, refusal codes and successor bundles, and no code yet.
    mapped id. A spec may name `user: {uid, gid}`, which wins. **A config `User` that is a name is
    refused** `image.user-unresolved` (422) unless the spec names a numeric `user`; no
    `/etc/passwd` or `/etc/group` of the tree is read.
+   - Corrected 2026-12-01, facts found by the implementation of
+     `story:workload-spec-names-its-user-and-stop`, the decision unchanged: (a) a run's command
+     passes `--dev /dev`, and with it bubblewrap nests a second user namespace whose parent maps
+     uid 0, so inside the run `/proc/self/uid_map` reads `<inside id> 0 1`; the host-side read
+     above is the one that shows the daemon's uid. (b) bubblewrap 0.13.0 refuses a `--uid` or
+     `--gid` above 2,147,483,647, so an inside id runs from 0 to 2,147,483,647.
 6. **The config of the image is the default of the workload spec.** `argv` is the config
    `Entrypoint` followed by `Cmd`, and a spec `argv` replaces both; `cwd` is the spec value, else
    `WorkingDir`, else `/`; **`env` is the config environment and the spec environment merged by

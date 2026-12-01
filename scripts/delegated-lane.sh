@@ -959,6 +959,16 @@ for line in \
   'runtime workloads restart leaves a stopped workload: executed' \
   'runtime workloads restart counts no stopped workload: executed' \
   'runtime workloads restart leaves no cgroup of a stopped workload: executed' \
+  'runtime workloads user seen inside: executed' \
+  'runtime workloads user maps one id: executed' \
+  'runtime workloads user applied: executed' \
+  'runtime workloads defaults applied: executed' \
+  'runtime workloads stop signal: executed' \
+  'runtime workloads stop signal ends the program: executed' \
+  'runtime workloads stop applied: executed' \
+  'runtime workloads stop grace: executed' \
+  'runtime workloads stop grace leaves no cgroup: executed' \
+  'runtime workloads restart stops by the spec: executed' \
   'runtime workloads elapsed ' \
   'runtime workloads on-failure restarts: executed' \
   'runtime workloads on-failure last exit: executed' \
