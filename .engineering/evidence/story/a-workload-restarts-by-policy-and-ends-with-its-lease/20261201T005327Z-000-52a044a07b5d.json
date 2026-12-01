@@ -1,0 +1,12 @@
+{
+  "at": "2026-12-01T00:53:27Z",
+  "actor": "human:operator",
+  "artifact": "story:a-workload-restarts-by-policy-and-ends-with-its-lease",
+  "kind": "story",
+  "revision": 7,
+  "change": {
+    "change": "evidence",
+    "kind": "approval",
+    "source": "acceptance critic, four rounds (before the split, then three on the revised body against slices A and the SDK client on main): every finding applied as written (both sides of the 30,000 ms reset and of the 100-end bound, the limit end split into host and daemon units, the start-after-bound reset as a host unit, workload.failed from the bound with restarts 99 and refusal null, the hash guard against a literal from main, 0.34.0 named, INPUT_REFUSALS rows and vectors for both new routes)"
+  }
+}

@@ -2,7 +2,7 @@
 format: aep.planning-md/3
 id: story:a-workload-restarts-by-policy-and-ends-with-its-lease
 kind: story
-status: draft
+status: active
 title: A workload restarts by its policy and ends with its lease
 summary: 'Consumer gap 1, second half: restart on-failure and always with back-off and failed, the restart route, lease_ttl, lease renewal and lease-expired, in the bundle after the first workload slice.'
 owner: substrate
@@ -51,7 +51,10 @@ scope:
   path: xtask/src/bundle.rs
 - confidence: inferred
   path: xtask/src/bundle/workloads.rs
-revision: 5
+revision: 8
+transitions:
+- {from: "draft", to: "proposed", at: "2026-12-01T00:53:20Z", actor: "human:operator", revision: 7}
+- {from: "proposed", to: "active", at: "2026-12-01T00:53:27Z", actor: "human:operator", revision: 8, decided_on: {"recorded":{"approval":1}}}
 ---
 # Story: a workload restarts by its policy and ends with its lease
 
@@ -119,13 +122,13 @@ caller of the SDK.
   `runtime_clean_room_restarts_workloads_by_policy` with its own `WORKLOAD_POLICY_DELEGATED_NAMES`.
 - `crates/b10x-substrate-sdk/src/lib.rs`, `model.rs`, `tests/managed.rs`. These files are also
   `story:sdk-drives-workload-routes`'s, which this story depends on, so the two never run at once.
-- `xtask/bundle-source/<next>/`, `contracts/substrate-wire/<next>/`, `xtask/src/bundle.rs`,
+- `xtask/bundle-source/0.34.0/`, `contracts/substrate-wire/0.34.0/`, `xtask/src/bundle.rs`,
   `xtask/src/bundle/workloads.rs`.
 - The SDK's unit tests read HTTP vectors of `contracts/substrate-wire/0.33.0/` by
   `include_str!` in `crates/b10x-substrate-sdk/src/lib.rs` (ten reads on main: eight of
   `vectors/http/machine-probe.json`, for example `:2580`, and one each of `exec-get.json` and
   `pipe-session-start.json`), plus any `story:sdk-drives-workload-routes` adds. Each moves to
-  `contracts/substrate-wire/<next>/` in this change, as the `0.33.0` change moved each from
+  `contracts/substrate-wire/0.34.0/` in this change, as the `0.33.0` change moved each from
   `0.32.0`.
 - `scripts/delegated-lane.sh`, `scripts/gate.sh`, `AGENTS.md`, `STATUS.md`,
   `docs/design/01-contract.md`.
@@ -174,11 +177,12 @@ stopped with the cause `lease-expired`.
 - none of the tests, functions, runner lines or constants named below (`WORKLOAD_STABLE_MS`,
   `MAX_WORKLOAD_CONSECUTIVE_RESTARTS`, `runtime_clean_room_restarts_workloads_by_policy`,
   `WORKLOAD_POLICY_DELEGATED_NAMES`, the `runtime workloads <case>` and `sdk workload ...` lines of
-  this story) exists, and the SDK has no workload builder or client yet
-  (`story:sdk-drives-workload-routes`).
+  this story) exists, and the SDK's workload builder and client
+  (`story:sdk-drives-workload-routes`) have no `on-failure` or `always` policy, no `lease_ttl`,
+  and no `restart` or `renew_lease` call.
 
-One item is outside this claim: § 8 item 7 is a regression guard, green on main, and is marked as
-one.
+Two items are outside this claim, each a regression guard, green on main and marked as one: § 6
+item 3 and § 8 item 7.
 
 Terms are those of `story:host-driver-supervised-workload`. *Runner line:* each delegated case
 prints `runtime workloads <case>: executed`, and its `<case>` is an entry of
@@ -205,8 +209,13 @@ unit* name the same test files as there.
 7. Delegated: 3 s after that stop it still reads `stopped`, with `restarts` unchanged: the
    daemon's own signal is not a failure. Runner line `runtime workloads on-failure stop is not a
    failure: executed`.
-8. Host unit `an_end_at_memory_max_is_a_failure_under_on_failure`: the end goes to `backoff` with
-   `cause: limit`.
+8. Host unit `an_end_at_memory_max_is_a_failure_under_on_failure`: under `on-failure`, a run that
+   ends with `WorkloadRunEnd.limit` true and exit code 0 is followed by a wait and a new run; the
+   supervisor's observation between the two is the back-off one, which `WorkloadObservation`
+   gains in this change. Red on main: `WorkloadObservation` has no such variant.
+9. Daemon unit `a_limit_end_under_on_failure_reads_backoff_with_cause_limit`: the record that
+   observation yields reads state `backoff` and `last_exit.cause: limit`. Red on main: the state
+   `backoff` is not served.
 
 ### 2. Always
 
@@ -222,13 +231,21 @@ unit* name the same test files as there.
 
 1. Host unit `the_backoff_doubles_from_1000_ms_to_60000_ms`: on a test clock, the waits before
    restarts 1 to 8 are 1,000, 2,000, 4,000, 8,000, 16,000, 32,000, 60,000 and 60,000 ms.
-2. Host unit `a_run_of_workload_stable_ms_resets_the_backoff`: after a run of 30,000 ms, the next
-   wait is 1,000 ms.
-3. Host unit `the_100th_consecutive_end_is_failed`: the state is `failed`.
-4. Host unit `no_spawn_follows_the_100th_consecutive_end`.
-5. Host unit `a_failed_workload_emits_workload_failed`.
-6. Daemon unit `a_start_of_a_failed_workload_makes_it_starting`.
-7. Daemon unit `a_start_of_a_failed_workload_resets_its_backoff`: its next wait is 1,000 ms.
+2. Host unit `a_run_of_workload_stable_ms_resets_the_backoff`: after three failed ends, a run of
+   30,000 ms is followed by a wait of 1,000 ms.
+3. Host unit `a_run_short_of_workload_stable_ms_keeps_the_backoff`: after three failed ends, a run
+   of 29,999 ms is followed by a wait of 8,000 ms.
+4. Host unit `the_99th_consecutive_end_backs_off_and_the_100th_fails`: on a test clock, after the
+   99th consecutive end the observation is the back-off one, and after the 100th it is failed.
+5. Host unit `no_spawn_follows_the_100th_consecutive_end`: the test's spawn counter stays at 100
+   after the 100th end, for a test-clock minute past it.
+6. Daemon unit `the_100th_consecutive_end_emits_workload_failed`: a supervisor observation of the
+   100th consecutive end yields state `failed`, `restarts` 99, and exactly one `workload.failed`
+   event, whose `refusal` is null (slice A's `workload.failed` for a refused relaunch carries
+   the refusal code in `refusal`).
+7. Host unit `a_start_after_the_bound_resets_its_backoff`: on a test clock, a supervisor made
+   failed by its 100th consecutive end and then started waits 1,000 ms after its next failed
+   end.
 8. Daemon unit `a_crash_loop_writes_no_ledger_row`: after 10 restarts by policy, the subject's
    ledger holds as many rows as after the deploy (decision 7).
 9. Daemon unit `restarts_counts_each_policy_restart`: after those 10 restarts, `restarts` is 10.
@@ -277,8 +294,11 @@ unit* name the same test files as there.
    `story:host-driver-supervised-workload` changes to this answer in the same change.
 2. Portable lane: a deploy with `lease_ttl` 1,000 answers 501 `workload.unserved`, where `0.33.0`
    answered 422. The case of § 2 item 6 of that story changes with it.
-3. Wire unit `a_never_deploy_hashes_as_on_0_33_0`: the request hash of a deploy with `restart:
-   "never"` and no `lease_ttl` equals its hash under `0.33.0`.
+3. Regression guard, green on main and outside the red-on-main claim: wire unit
+   `a_never_deploy_hashes_as_on_0_33_0` compares the request hash of one fixed deploy with
+   `restart: "never"` and no `lease_ttl` with a hex literal in the test. The literal is computed
+   on main (bundle `0.33.0`) before this change's first edit, and the commit that adds the test
+   names the main commit it was computed on.
 
 ### 7. SDK
 
@@ -294,18 +314,21 @@ unit* name the same test files as there.
 
 ### 8. The bundle
 
-1. `cargo xtask check-bundles <next>` exits 0, where `<next>` is the next free number after
-   `0.33.0` (`0.34.0` if nothing cuts first). On main it fails: no such source or bundle.
-2. Its `bundle.json` names the released bundle immediately below it as its predecessor
-   (`story:contract-gate-predecessor-adjacency`): `0.33.0` when nothing is cut between.
+1. `cargo xtask check-bundles 0.34.0` exits 0. On main it fails: no such source or bundle.
+2. Its `bundle.json` names `0.33.0` as its predecessor
+   (`story:contract-gate-predecessor-adjacency`). Should another bundle take `0.34.0` first, this
+   story is revised to the next number before its implementation starts.
 3. That `bundle.json` states `adds_routes: 2`.
 4. `xtask/src/bundle/workloads.rs` holds `WORKLOAD_STABLE_MS` and
    `MAX_WORKLOAD_CONSECUTIVE_RESTARTS` each to its wire constant.
 5. The same checker reads the `restart` enum of the deploy schema as exactly `["never",
    "on-failure", "always"]`.
-6. `scripts/gate.sh` ends its `check-bundles` list with `<next>`.
+6. `scripts/gate.sh` ends its `check-bundles` list with `0.34.0`.
 7. Regression guard, green on main and outside the red-on-main claim: `bash scripts/gate.sh` exits
    0 with every released bundle byte for byte unchanged.
+8. `xtask/src/bundle/workloads.rs`'s `INPUT_REFUSALS` holds the restart and the lease-renewal
+   routes, each with `workload.not-found` (404), and `0.34.0` holds an HTTP vector of each route
+   answering it; `check-bundles 0.34.0` exits 1 when either row or either vector is removed.
 
 ### 9. The lane
 
