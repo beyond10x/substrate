@@ -6,7 +6,8 @@ use b10x_substrate_sdk::{
     AppliedWritableRoot, Client, ExecMeasurement, ExecutionPolicy, ExpectedFileState,
     FileEditInput, FilePatchInput, ImageState, LinePatchEdit, MAX_WRITABLE_ROOTS, ManagedDaemon,
     MetricsObservation, MetricsResourceKind, PipeFrame, PtyWindow, RefusalClass, SdkError,
-    TextMatchPolicy, WritableHostRoot, WritableRoot,
+    TextMatchPolicy, WorkloadLimits, WorkloadLogStream, WorkloadObservation, WorkloadState,
+    WritableHostRoot, WritableRoot,
 };
 
 #[path = "../../../test-support/image_archive.rs"]
@@ -1399,6 +1400,265 @@ async fn delegated_oci_image_is_uploaded_from_its_layout_and_run() {
     assert_eq!(uploaded.state, ImageState::Available);
     eprintln!("sdk oci image delegated: executed");
     managed.shutdown().await.expect("managed shutdown");
+}
+
+/// The bounds of every workload run of these cases.
+const WORKLOAD_LIMITS: WorkloadLimits = WorkloadLimits {
+    processes: 16,
+    memory_bytes: 64 * 1024 * 1024,
+    cpu_millicores: 500,
+};
+
+/// How often a workload poll reads, and how long it reads before it fails.
+const WORKLOAD_POLL: Duration = Duration::from_millis(100);
+const WORKLOAD_DEADLINE: Duration = Duration::from_secs(5);
+
+/// `cargo test` kills nothing, so the delegated workload function holds itself to the 60 s a
+/// test may run.
+const WORKLOAD_FUNCTION_BOUND: Duration = Duration::from_mins(1);
+
+/// `story:sdk-drives-workload-routes` item 2, portable lane: without the delegated root no probe
+/// proves a supervised workload, so `Machine::workload_supervised()` is false and a deploy is the
+/// daemon's `workload.unserved` with status 501.
+#[tokio::test]
+async fn a_workload_deploy_is_unserved_by_name_without_the_fact() {
+    let data = unix_socket::tempdir("workload/substrate.sock");
+    let root = data.path().join("workload");
+    let mut managed = ManagedDaemon::builder()
+        .data_dir(&root)
+        .deployment("sdk_workload_unserved")
+        .external_binary(daemon_binary())
+        .startup_timeout(readiness::DAEMON_READINESS)
+        .start()
+        .await
+        .expect("managed daemon starts");
+    assert!(!managed.client().machine().workload_supervised());
+    let Err(SdkError::Refusal(refusal)) = managed
+        .client()
+        .workload("sdk-unserved")
+        .image(format!("sha256:{}", "a".repeat(64)))
+        .argv(["/bin/probe", "say", "sdk"])
+        .limits(WORKLOAD_LIMITS)
+        .deploy()
+        .await
+    else {
+        panic!("a workload is refused where no probe proved one")
+    };
+    assert_eq!(refusal.class, RefusalClass::Unserved);
+    assert_eq!(refusal.code, "workload.unserved");
+    assert_eq!(refusal.status, Some(501));
+    managed.shutdown().await.expect("managed shutdown");
+}
+
+/// Reads the workload `id` every [`WORKLOAD_POLL`] until its observed state is `state`, for at
+/// most [`WORKLOAD_DEADLINE`].
+async fn await_workload(client: &Client, id: &str, state: WorkloadState) -> WorkloadObservation {
+    let deadline = tokio::time::Instant::now() + WORKLOAD_DEADLINE;
+    loop {
+        let workload = client.get_workload(id).await.expect("the workload reads");
+        if workload.state == Some(state) {
+            return workload;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{id} is not {state:?} within {WORKLOAD_DEADLINE:?}: {workload:?}"
+        );
+        tokio::time::sleep(WORKLOAD_POLL).await;
+    }
+}
+
+/// Follows the events of the workload `id` from `cursor` every [`WORKLOAD_POLL`] until one is
+/// `transition`, for at most [`WORKLOAD_DEADLINE`], and returns the cursor after the page that
+/// held it, so an event later on that page is not read again by the next call.
+async fn await_workload_event(
+    client: &Client,
+    id: &str,
+    cursor: Option<String>,
+    transition: &str,
+) -> Option<String> {
+    let deadline = tokio::time::Instant::now() + WORKLOAD_DEADLINE;
+    let mut cursor = cursor;
+    let mut seen = Vec::new();
+    loop {
+        let page = client
+            .workload_events(id, cursor.as_deref(), 1000)
+            .await
+            .expect("the workload's events read");
+        cursor = Some(page.next_cursor.clone());
+        for event in page.events {
+            assert_eq!(event.workload, id, "only the workload's own events");
+            if event.transition == transition {
+                return cursor;
+            }
+            seen.push(event.transition);
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no {transition} of {id} within {WORKLOAD_DEADLINE:?}; seen {seen:?}"
+        );
+        tokio::time::sleep(WORKLOAD_POLL).await;
+    }
+}
+
+/// `story:sdk-drives-workload-routes` items 1, 3, 4, 10 and 11, delegated lane, on one daemon:
+/// the SDK uploads a tar image, reads `Machine::workload_supervised()` true, deploys a workload
+/// on the image's digest twice under one operation id and lists one, sees it `running`, reads
+/// its log and its `workload.running` event, stops it and receives `workload.stopped`, starts it
+/// again and reads run 2 on the uploaded digest, stops it again and deletes it.
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // One daemon drives one workload from deploy to delete.
+async fn delegated_workload_is_driven_from_deploy_to_delete() {
+    let began = std::time::Instant::now();
+    let Some(cgroup_root) = std::env::var_os("SUBSTRATE_VECTORS_CGROUP_ROOT") else {
+        eprintln!("delegated SDK workload lane absent: SUBSTRATE_VECTORS_CGROUP_ROOT is not set");
+        return;
+    };
+    let data = unix_socket::tempdir("delegated-wl/substrate.sock");
+    let root = data.path().join("delegated-wl");
+    let store = data.path().join("images");
+    std::fs::create_dir(&store).expect("the store directory");
+    std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o700))
+        .expect("an owner-private store");
+    let program = match image_archive::image_program(data.path()) {
+        Ok(program) => program,
+        Err(cause) => {
+            eprintln!("sdk workload delegated: ABSENT ({cause})");
+            return;
+        }
+    };
+    let mut managed = ManagedDaemon::builder()
+        .data_dir(&root)
+        .deployment("sdk_workload_delegated")
+        .external_binary(daemon_binary())
+        .startup_timeout(readiness::DAEMON_READINESS)
+        .cgroup_root(&cgroup_root)
+        .image_store(&store)
+        .start()
+        .await
+        .expect("delegated managed daemon starts");
+    let client = managed.client().clone();
+
+    // Item 3: the fact before the first deploy.
+    assert!(
+        client.machine().workload_supervised(),
+        "{:?}",
+        client.machine().facts
+    );
+    eprintln!("sdk workload supervised delegated: executed");
+
+    let archive = image_archive::ImageTar::default()
+        .directory("bin")
+        .file("bin/probe", 0o755, &program)
+        .gzip();
+    let image = client
+        .upload_image_archive(&archive)
+        .await
+        .expect("the archive uploads");
+    assert_eq!(image.state, ImageState::Available);
+    let digest = image.digest;
+
+    // Item 4: the first deploy, sent twice under one operation id.
+    let deploy = client
+        .workload("sdk-workload")
+        .image(&digest)
+        .argv(["/bin/probe", "say", "sdk"])
+        .limits(WORKLOAD_LIMITS)
+        .label("case", "sdk")
+        .operation_id(ulid::Ulid::generate().to_string());
+    let first = deploy
+        .clone()
+        .deploy()
+        .await
+        .expect("the deploy is answered");
+    let second = deploy
+        .deploy()
+        .await
+        .expect("the replayed deploy is answered");
+    assert_eq!(first.id, second.id, "one operation id names one workload");
+    let listed = client.list_workloads().await.expect("the workloads list");
+    assert_eq!(
+        listed
+            .iter()
+            .map(|workload| workload.id.as_str())
+            .collect::<Vec<_>>(),
+        [first.id.as_str()],
+        "the replay deployed nothing more"
+    );
+    eprintln!("sdk workload deploy replay delegated: executed");
+    let id = first.id;
+
+    // Item 1: running, a log line, `workload.running`, a stop and `workload.stopped`.
+    await_workload(&client, &id, WorkloadState::Running).await;
+    let deadline = tokio::time::Instant::now() + WORKLOAD_DEADLINE;
+    loop {
+        let logs = client.workload_logs(&id).await.expect("the log ring reads");
+        assert_eq!(logs.workload, id);
+        if logs
+            .lines
+            .iter()
+            .any(|line| line.stream == WorkloadLogStream::Stdout && line.text == "sdk out")
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no log line within {WORKLOAD_DEADLINE:?}: {logs:?}"
+        );
+        tokio::time::sleep(WORKLOAD_POLL).await;
+    }
+    let cursor = await_workload_event(&client, &id, None, "workload.running").await;
+    client
+        .stop_workload(&id, None)
+        .await
+        .expect("the stop is answered");
+    await_workload(&client, &id, WorkloadState::Stopped).await;
+    let cursor = await_workload_event(&client, &id, cursor, "workload.stopped").await;
+
+    // Item 10: a start, `running` again, run 2 on the uploaded digest, and the list.
+    client
+        .start_workload(&id, None)
+        .await
+        .expect("the start is answered");
+    await_workload(&client, &id, WorkloadState::Running).await;
+    let workload = client.get_workload(&id).await.expect("the workload reads");
+    let applied = workload
+        .applied
+        .expect("a running workload's applied record");
+    assert_eq!(applied.run, 2);
+    assert_eq!(applied.image.digest, digest);
+    let listed = client.list_workloads().await.expect("the workloads list");
+    assert!(
+        listed.iter().any(|workload| workload.id == id),
+        "{listed:?}"
+    );
+    client
+        .stop_workload(&id, None)
+        .await
+        .expect("the second stop is answered");
+    await_workload(&client, &id, WorkloadState::Stopped).await;
+    await_workload_event(&client, &id, cursor, "workload.stopped").await;
+    eprintln!("sdk workload start list get delegated: executed");
+
+    assert!(
+        client
+            .delete_workload(&id, None)
+            .await
+            .expect("the delete is answered")
+    );
+    let Err(SdkError::Refusal(refusal)) = client.get_workload(&id).await else {
+        panic!("a deleted workload is no record")
+    };
+    assert_eq!(refusal.code, "workload.not-found");
+    eprintln!("sdk workload delegated: executed");
+    managed.shutdown().await.expect("managed shutdown");
+
+    // Item 11.
+    let elapsed = began.elapsed();
+    eprintln!("sdk workload elapsed {}", elapsed.as_millis());
+    assert!(
+        elapsed < WORKLOAD_FUNCTION_BOUND,
+        "the workload cases ran {elapsed:?}, over {WORKLOAD_FUNCTION_BOUND:?}"
+    );
 }
 
 /// Adversary pass on the SDK and CLI review of 0.24.0 (`tests/adversary_review_0_24/mod.rs`).

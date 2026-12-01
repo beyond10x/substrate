@@ -51,7 +51,7 @@ scope:
   path: xtask/src/bundle.rs
 - confidence: inferred
   path: xtask/src/bundle/workloads.rs
-revision: 4
+revision: 5
 ---
 # Story: a workload restarts by its policy and ends with its lease
 
@@ -81,9 +81,15 @@ logs, reconcile after a daemon restart) with `restart: never` alone. This story 
   durably before the driver acts; a restart by policy is not an operation;
 - decision 9: the events `workload.backoff` and `workload.lease-expired`.
 
-ADR 0059 decision 10 makes this slice its own successor bundle. ADR 0056 needs the one amendment
-sentence that `story:host-driver-supervised-workload` states (the first slice cut as two
-bundles); this story adds no other.
+ADR 0059 decision 10 makes this slice its own successor bundle. The ADR 0056 amendment that
+`story:host-driver-supervised-workload` stated has landed: decision 2, "Amended 2026-11-30",
+cuts the first slice as two successor bundles, `0.33.0` with `restart: never` alone and the next
+with the rest, the decisions unchanged. This story needs no other amendment.
+
+One extension of decision 10: it names `workload.not-found` (404) for a stop, start, restart or
+delete of an absent workload or another subject's, and does not name lease renewal. This story
+extends that refusal to lease renewal (§ 5 item 8), consistent with stop, start and restart; the
+code and its status are the ones decision 10 already names.
 
 ## What it adds to the first slice
 
@@ -115,6 +121,12 @@ caller of the SDK.
   `story:sdk-drives-workload-routes`'s, which this story depends on, so the two never run at once.
 - `xtask/bundle-source/<next>/`, `contracts/substrate-wire/<next>/`, `xtask/src/bundle.rs`,
   `xtask/src/bundle/workloads.rs`.
+- The SDK's unit tests read HTTP vectors of `contracts/substrate-wire/0.33.0/` by
+  `include_str!` in `crates/b10x-substrate-sdk/src/lib.rs` (ten reads on main: eight of
+  `vectors/http/machine-probe.json`, for example `:2580`, and one each of `exec-get.json` and
+  `pipe-session-start.json`), plus any `story:sdk-drives-workload-routes` adds. Each moves to
+  `contracts/substrate-wire/<next>/` in this change, as the `0.33.0` change moved each from
+  `0.32.0`.
 - `scripts/delegated-lane.sh`, `scripts/gate.sh`, `AGENTS.md`, `STATUS.md`,
   `docs/design/01-contract.md`.
 
@@ -134,7 +146,7 @@ Who enforces the 60 s bound differs by lane:
 - **Gate test step.** The function's portable branch and the wire and daemon units run under
   cargo-nextest, which kills a test at 60 s (`.config/nextest.toml:5`: `slow-timeout` period
   30 s, `terminate-after = 2`). The step keeps its 120 s budget.
-- **Delegated lane.** The lane runs `cargo test` (`scripts/delegated-lane.sh:849` for the runtime
+- **Delegated lane.** The lane runs `cargo test` (`scripts/delegated-lane.sh:854` for the runtime
   vectors, `require_executed -p b10x-substrate-sdk managed` at `:776` for the SDK), which kills
   nothing. So the policy function and each delegated SDK case assert their own elapsed time under
   60 s (§ 9 item 3). Killing a test at 60 s on that lane is
@@ -149,12 +161,23 @@ A workload under `on-failure` or `always` is started again after the back-off an
 after its bound. A restart route stops and starts it. A workload whose lease is not renewed is
 stopped with the cause `lease-expired`.
 
-**Red on main, for every item:** main has no workload route at all (no `/v1/workloads` in
-`contracts/substrate-wire/0.32.0/operations.json`). After `story:host-driver-supervised-workload`,
-the items stay red for one reason: `restart` holds `never` alone and the spec has no `lease_ttl`,
-so the deploys below are `request.schema-invalid`. Also, `0.33.0` serves no restart or lease
-renewal route. None of the tests, functions, runner lines or constants named below exists. One
-item is outside this claim: § 8 item 7 is a regression guard, green on main, and is marked as
+**Red on main, for every item:** main ships the first slice, bundle `0.33.0`, whose
+`contracts/substrate-wire/0.33.0/operations.json` serves `workloads.deploy`, `.get`, `.list`,
+`.stop`, `.start`, `.delete` and `.logs`. What `0.33.0` lacks is what the items need:
+
+- no restart route and no lease renewal route (neither `/restart` nor `/lease/renew` under
+  `/v1/workloads/{workload_id}`);
+- no `lease_ttl`: the deploy schema has no such member and refuses unknown members, so a deploy
+  with one is `request.schema-invalid`;
+- the narrow enum: `workload-restart` in `schemas/common.json` is `["never"]`, so a deploy with
+  `on-failure` or `always` is `request.schema-invalid`;
+- none of the tests, functions, runner lines or constants named below (`WORKLOAD_STABLE_MS`,
+  `MAX_WORKLOAD_CONSECUTIVE_RESTARTS`, `runtime_clean_room_restarts_workloads_by_policy`,
+  `WORKLOAD_POLICY_DELEGATED_NAMES`, the `runtime workloads <case>` and `sdk workload ...` lines of
+  this story) exists, and the SDK has no workload builder or client yet
+  (`story:sdk-drives-workload-routes`).
+
+One item is outside this claim: § 8 item 7 is a regression guard, green on main, and is marked as
 one.
 
 Terms are those of `story:host-driver-supervised-workload`. *Runner line:* each delegated case
@@ -239,11 +262,11 @@ unit* name the same test files as there.
    the daemon's actor, written before the driver's stop.
 7. Delegated: a `say` workload with `lease_ttl` 2,000, renewed after 1,000 ms, still reads
    `running` 2,500 ms after its deploy. Runner line `runtime workloads lease renewed: executed`.
-8. Daemon unit `a_renewal_of_an_absent_workload_is_not_found`: 404 `workload.not-found`.
+8. Daemon unit `a_renewal_of_an_absent_workload_is_not_found`: 404 `workload.not-found`. This
+   story's extension of decision 10 to renewal (§ Decided by).
 9. Wire unit `lease_ttl_takes_1000_and_refuses_999`: the deploy schema of this story's bundle
-   accepts a spec with `lease_ttl` 1,000 and refuses one with 999. Red after
-   `story:host-driver-supervised-workload`: its schema refuses every `lease_ttl`, so the
-   accepting half fails.
+   accepts a spec with `lease_ttl` 1,000 and refuses one with 999. Red on main: the `0.33.0`
+   schema refuses every `lease_ttl`, so the accepting half fails.
 10. Wire unit `lease_ttl_takes_86400000_and_refuses_86400001`: the same schema accepts
     `lease_ttl` 86,400,000 and refuses 86,400,001. Red for the same reason.
 
@@ -291,7 +314,7 @@ unit* name the same test files as there.
    assertion checks.
 3. The policy function and each delegated SDK case of § 7 read an `Instant` at their first line.
    Before they return, each asserts that less than 60 s has passed, so a run past 60 s fails the
-   case on the delegated lane, where `cargo test` kills nothing (`scripts/delegated-lane.sh:849`,
+   case on the delegated lane, where `cargo test` kills nothing (`scripts/delegated-lane.sh:854`,
    `:776`). The policy function prints `runtime workloads policy elapsed <ms>`, and
    `scripts/delegated-lane.sh` requires that line. Red on main: neither the function nor the cases
    exist.

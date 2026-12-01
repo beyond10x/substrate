@@ -2,7 +2,7 @@
 format: aep.planning-md/3
 id: story:host-driver-supervised-workload
 kind: story
-status: active
+status: implemented
 title: A confined workload on the host driver is deployed, runs until stopped and is reconciled after a daemon restart
 summary: 'Consumer gap 1: the workload family of design 01 section 3.3 on the host driver, confined like an exec, supervised by the daemon, no container daemon.'
 owner: substrate
@@ -50,10 +50,11 @@ scope:
   path: xtask/src/bundle.rs
 - confidence: inferred
   path: xtask/src/bundle/workloads.rs
-revision: 9
+revision: 10
 transitions:
 - {from: "draft", to: "proposed", at: "2026-11-30T20:06:35Z", actor: "human:operator", revision: 8}
 - {from: "proposed", to: "active", at: "2026-11-30T20:06:36Z", actor: "human:operator", revision: 9, decided_on: {"recorded":{"approval":1}}}
+- {from: "active", to: "implemented", at: "2026-11-30T23:02:20Z", actor: "human:operator", revision: 10, decided_on: {"recorded":{"test_result":1,"approval":1}}}
 ---
 # Story: a confined workload on the host driver runs until stopped and is relaunched after a daemon restart
 

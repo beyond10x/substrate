@@ -743,3 +743,6 @@ async fn a_working_directory_keeps_its_rule_its_last_selection_and_its_refusal()
 
 /// `substrate_wire::MAX_WORKDIR_BYTES`, which the SDK does not export: design 26 § 1 states it.
 const MAX_WORKDIR_BYTES: usize = 4096;
+
+#[path = "../adversary_review_workloads/mod.rs"]
+mod workloads;

@@ -13,6 +13,7 @@ mod model;
 #[path = "../../../test-support/unix_socket.rs"]
 mod test_unix_socket;
 mod transport;
+mod workloads;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -38,8 +39,9 @@ pub use model::{
     ExecExit, ExecObservation, ExecState, ExecutionPolicy, ExecutionPolicyBuilder, FileContents,
     FileObservation, Lease, Machine, MetricsObservation, MetricsSample, ObservedRefusal, Operation,
     OperationState, OutputPage, OutputStream, PipeFrame, PipeSessionObservation, PipeSessionState,
-    Refusal, RefusalClass, RunOutput, Signal, WorkspaceObservation, WorkspaceOrigin,
-    WorkspaceState,
+    Refusal, RefusalClass, RunOutput, Signal, WorkloadEvent, WorkloadEventPage, WorkloadExit,
+    WorkloadExitCause, WorkloadObservation, WorkloadRestart, WorkloadState, WorkspaceObservation,
+    WorkspaceOrigin, WorkspaceState,
 };
 pub use substrate_wire::{
     AppliedConfinement, AppliedWritableRoot, ConfinementFamily, ConfinementProperty,
@@ -52,10 +54,13 @@ pub use substrate_wire::{
     MetricsResourceKind, PipeSessionCapabilities, ProcessStreamEnd, ProcessStreamGap,
     ProcessStreamItem, ProcessStreamItemKind, PtyWindow, RESOURCE_USAGE_SAMPLE_INTERVAL_MS,
     ReadOnlyFile, ReadOnlyRoot, SecretSlotRequest, SessionAttachmentState, SessionMode,
-    SnapshotMetadata, SnapshotPage, StorageLimit, TextMatchPolicy, UnifiedDiff, WorkspaceAccess,
-    WorkspaceTree, WorkspaceTreeEntry, WritableGitRoot, WritableHostRoot, WritableRoot,
+    SnapshotMetadata, SnapshotPage, StorageLimit, TextMatchPolicy, UnifiedDiff, WorkloadApplied,
+    WorkloadDesired, WorkloadLimits, WorkloadLogLine, WorkloadLogStream, WorkloadLogs,
+    WorkspaceAccess, WorkspaceTree, WorkspaceTreeEntry, WritableGitRoot, WritableHostRoot,
+    WritableRoot,
 };
 pub use transport::{EventStream, MetricsStream, ProcessEventStream, RemoteEndpoint};
+pub use workloads::WorkloadBuilder;
 
 use transport::{IdKind, Transport, decode_result, encode_path, id_segment};
 
@@ -2982,6 +2987,450 @@ mod tests {
         server.await.expect("fake daemon task");
     }
 
+    /// The operation id of a workload mutation whose first answer is lost.
+    const LOST_WORKLOAD_OPERATION: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAW";
+    /// The id of the workload in the `0.33.0` deploy vector.
+    const VECTOR_WORKLOAD: &str = "wl_01JADR0056VECTOR0000000001";
+
+    /// The answer of the `0.33.0` machine probe vector.
+    fn machine_answer() -> Vec<u8> {
+        serde_json::to_vec(
+            serde_json::from_str::<Value>(include_str!(
+                "../../../contracts/substrate-wire/0.33.0/vectors/http/machine-probe.json"
+            ))
+            .expect("machine vector")
+            .pointer("/expected/response/body")
+            .expect("machine response body"),
+        )
+        .expect("machine response JSON")
+    }
+
+    /// The running workload `workloads.deploy` answers in its `0.33.0` vector.
+    fn vector_workload() -> Value {
+        serde_json::from_str::<Value>(include_str!(
+            "../../../contracts/substrate-wire/0.33.0/vectors/http/workload-deploy-answers-a-running-workload.json"
+        ))
+        .expect("deploy vector")
+        .pointer("/expected/response/body/result")
+        .expect("deploy result")
+        .clone()
+    }
+
+    /// A page of the event feed that holds no event of the workload still says how far the feed
+    /// was read: its `through_sequence` and `next_cursor` are the feed page's, so a follower
+    /// tells "caught up" from "not yet read".
+    #[tokio::test]
+    async fn a_workload_event_page_without_its_events_says_how_far_the_feed_was_read() {
+        let vector: Value = serde_json::from_str(include_str!(
+            "../../../contracts/substrate-wire/0.33.0/vectors/http/event-list.json"
+        ))
+        .expect("event list vector");
+        let body = vector
+            .pointer("/expected/response/body")
+            .expect("event list body")
+            .clone();
+        let through = body
+            .pointer("/result/through_seq")
+            .and_then(Value::as_u64)
+            .expect("through_seq");
+        let cursor = body
+            .pointer("/result/next_cursor")
+            .and_then(Value::as_str)
+            .expect("next_cursor")
+            .to_owned();
+        let temporary = crate::test_unix_socket::tempdir("daemon.sock");
+        let socket = temporary.path().join("daemon.sock");
+        let listener = UnixListener::bind(&socket).expect("bind fake daemon");
+        let machine = machine_answer();
+        let page = serde_json::to_vec(&body).expect("event page JSON");
+        let server = tokio::spawn(async move {
+            answer_one(
+                &listener,
+                "GET /v1/machine HTTP/1.1\r\n",
+                "200 OK",
+                &machine,
+            )
+            .await;
+            answer_one(&listener, "GET /v1/events?", "200 OK", &page).await;
+        });
+        let client = Client::builder()
+            .unix_socket(&socket)
+            .connect()
+            .await
+            .expect("connect fake daemon");
+        let page = client
+            .workload_events(VECTOR_WORKLOAD, None, 100)
+            .await
+            .expect("the feed page reads");
+        server.await.expect("fake daemon task");
+        assert!(page.events.is_empty(), "{page:?}");
+        assert_eq!(page.through_sequence, through);
+        assert_eq!(page.next_cursor, cursor);
+    }
+
+    /// The deploy of the `0.33.0` deploy vector, built with the SDK's builder.
+    fn vector_deploy(client: &Client) -> WorkloadBuilder {
+        client
+            .workload("web")
+            .image(format!("sha256:{}", "a".repeat(64)))
+            .argv(["/bin/probe", "say", "hello"])
+            .env("GREETING", "hi")
+            .limits(substrate_wire::WorkloadLimits {
+                processes: 16,
+                memory_bytes: 64 * 1024 * 1024,
+                cpu_millicores: 500,
+            })
+    }
+
+    /// A stub daemon drops the answer to the mutation whose request line starts with `head`,
+    /// answers the reconciliation `GET /v1/ops/{op}` with 404, checks that the second request
+    /// carries the same operation id and the same body, and answers it with `replayed`. Returns
+    /// what `call` returned.
+    async fn replayed_after_a_lost_answer<T, F, Fut>(
+        head: &'static str,
+        replayed: Value,
+        call: F,
+    ) -> T
+    where
+        F: FnOnce(Client) -> Fut,
+        Fut: Future<Output = T>,
+    {
+        let temporary = crate::test_unix_socket::tempdir("daemon.sock");
+        let socket = temporary.path().join("daemon.sock");
+        let listener = UnixListener::bind(&socket).expect("bind fake daemon");
+        let machine = machine_answer();
+        let server = tokio::spawn(async move {
+            answer_one(
+                &listener,
+                "GET /v1/machine HTTP/1.1\r\n",
+                "200 OK",
+                &machine,
+            )
+            .await;
+
+            let (mut stream, _) = listener.accept().await.expect("accept mutation");
+            let first = read_request(&mut stream).await;
+            assert!(
+                first.starts_with(head.as_bytes()),
+                "expected {head:?}, got {:?}",
+                String::from_utf8_lossy(&first[..first.len().min(80)])
+            );
+            assert_eq!(
+                serde_json::from_slice::<Value>(request_body(&first)).expect("mutation JSON")["op"],
+                LOST_WORKLOAD_OPERATION
+            );
+            drop(stream);
+
+            let missing = serde_json::to_vec(&serde_json::json!({
+                "api_version": "v1",
+                "request_id": "req_recovery",
+                "error": {
+                    "class": "refused",
+                    "code": "resource.not-found",
+                    "message": "The operation does not exist.",
+                    "retriable": false
+                }
+            }))
+            .expect("missing operation JSON");
+            answer_one(
+                &listener,
+                &format!("GET /v1/ops/{LOST_WORKLOAD_OPERATION} HTTP/1.1\r\n"),
+                "404 Not Found",
+                &missing,
+            )
+            .await;
+
+            let answer = serde_json::to_vec(&serde_json::json!({
+                "api_version": "v1",
+                "request_id": "req_replay",
+                "operation": LOST_WORKLOAD_OPERATION,
+                "result": replayed
+            }))
+            .expect("replay answer JSON");
+            let replay = answer_one(&listener, head, "200 OK", &answer).await;
+            assert_eq!(request_body(&replay), request_body(&first));
+        });
+
+        let client = Client::builder()
+            .unix_socket(&socket)
+            .connect()
+            .await
+            .expect("connect fake daemon");
+        let result = call(client).await;
+        server.await.expect("fake daemon task");
+        result
+    }
+
+    /// `story:sdk-drives-workload-routes` item 5: a deploy whose answer is lost is sent again
+    /// under its operation id with the same body, and the SDK returns the second answer's
+    /// workload.
+    #[tokio::test]
+    async fn a_lost_workload_deploy_response_replays_the_same_operation() {
+        let mut replayed = vector_workload();
+        replayed["id"] = "wl_replayed".into();
+        let workload = replayed_after_a_lost_answer(
+            "POST /v1/workloads HTTP/1.1\r\n",
+            replayed,
+            |client| async move {
+                vector_deploy(&client)
+                    .operation_id(LOST_WORKLOAD_OPERATION)
+                    .deploy()
+                    .await
+            },
+        )
+        .await
+        .expect("the replay answers the deploy");
+        assert_eq!(workload.id, "wl_replayed");
+        assert_eq!(workload.state, Some(WorkloadState::Running));
+    }
+
+    /// `story:sdk-drives-workload-routes` item 6: the same, for a stop.
+    #[tokio::test]
+    async fn a_lost_workload_stop_response_replays_the_same_operation() {
+        let mut replayed = vector_workload();
+        replayed["desired"] = "stopped".into();
+        replayed["observed"]["state"] = "stopped".into();
+        let workload = replayed_after_a_lost_answer(
+            "POST /v1/workloads/wl_01JADR0056VECTOR0000000001/stop HTTP/1.1\r\n",
+            replayed,
+            |client| async move {
+                client
+                    .stop_workload(VECTOR_WORKLOAD, Some(LOST_WORKLOAD_OPERATION.to_owned()))
+                    .await
+            },
+        )
+        .await
+        .expect("the replay answers the stop");
+        assert_eq!(workload.id, VECTOR_WORKLOAD);
+        assert_eq!(workload.desired, substrate_wire::WorkloadDesired::Stopped);
+        assert_eq!(workload.state, Some(WorkloadState::Stopped));
+    }
+
+    /// `story:sdk-drives-workload-routes` item 7: the same, for a start.
+    #[tokio::test]
+    async fn a_lost_workload_start_response_replays_the_same_operation() {
+        let mut replayed = vector_workload();
+        replayed["observed"]["state"] = "starting".into();
+        replayed["applied"]["run"] = 2.into();
+        let workload = replayed_after_a_lost_answer(
+            "POST /v1/workloads/wl_01JADR0056VECTOR0000000001/start HTTP/1.1\r\n",
+            replayed,
+            |client| async move {
+                client
+                    .start_workload(VECTOR_WORKLOAD, Some(LOST_WORKLOAD_OPERATION.to_owned()))
+                    .await
+            },
+        )
+        .await
+        .expect("the replay answers the start");
+        assert_eq!(workload.state, Some(WorkloadState::Starting));
+        assert_eq!(workload.applied.map(|applied| applied.run), Some(2));
+    }
+
+    /// `story:sdk-drives-workload-routes` item 8: the same, for a delete.
+    #[tokio::test]
+    async fn a_lost_workload_delete_response_replays_the_same_operation() {
+        let absent = replayed_after_a_lost_answer(
+            "DELETE /v1/workloads/wl_01JADR0056VECTOR0000000001 HTTP/1.1\r\n",
+            serde_json::json!({
+                "workload": VECTOR_WORKLOAD,
+                "absent": true,
+                "observed_at": "2026-08-13T12:00:01Z"
+            }),
+            |client| async move {
+                client
+                    .delete_workload(VECTOR_WORKLOAD, Some(LOST_WORKLOAD_OPERATION.to_owned()))
+                    .await
+            },
+        )
+        .await
+        .expect("the replay answers the delete");
+        assert!(absent);
+    }
+
+    /// `story:sdk-drives-workload-routes` item 9: each refusal of ADR 0056 decision 10 that
+    /// `0.33.0` serves reaches the caller as its code and its HTTP status. A stub answers the call
+    /// of each row with the status and the error body of that code's `0.33.0` HTTP vector. The
+    /// table holds one row per served code: the wire's workload refusals, the shape refusal and
+    /// the four image refusals a deploy reaches.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)] // One table and one stub daemon that answers it in order.
+    async fn every_served_workload_refusal_arrives_as_its_code() {
+        #[derive(Debug, Clone, Copy)]
+        enum Call {
+            Deploy,
+            Get,
+            Delete,
+        }
+        let table: [(&str, Call, &str); 11] = [
+            (
+                "request.schema-invalid",
+                Call::Deploy,
+                include_str!(
+                    "../../../contracts/substrate-wire/0.33.0/vectors/http/strict-request.json"
+                ),
+            ),
+            (
+                substrate_wire::WORKLOAD_UNSERVED,
+                Call::Deploy,
+                include_str!(
+                    "../../../contracts/substrate-wire/0.33.0/vectors/http/workload-deploy-without-the-fact-is-unserved.json"
+                ),
+            ),
+            (
+                substrate_wire::WORKLOAD_LIMIT,
+                Call::Deploy,
+                include_str!(
+                    "../../../contracts/substrate-wire/0.33.0/vectors/http/workload-deploy-beyond-32-workloads-is-a-limit.json"
+                ),
+            ),
+            (
+                substrate_wire::WORKLOAD_CPU_OVER_CEILING,
+                Call::Deploy,
+                include_str!(
+                    "../../../contracts/substrate-wire/0.33.0/vectors/http/workload-deploy-over-the-cpu-ceiling-is-refused.json"
+                ),
+            ),
+            (
+                substrate_wire::WORKLOAD_NAME_TAKEN,
+                Call::Deploy,
+                include_str!(
+                    "../../../contracts/substrate-wire/0.33.0/vectors/http/workload-deploy-of-a-name-in-use-is-taken.json"
+                ),
+            ),
+            (
+                substrate_wire::IMAGE_NOT_FOUND,
+                Call::Deploy,
+                include_str!(
+                    "../../../contracts/substrate-wire/0.33.0/vectors/http/image-get-of-no-record-is-not-found.json"
+                ),
+            ),
+            (
+                substrate_wire::IMAGE_ARCHIVE_UNSERVED,
+                Call::Deploy,
+                include_str!(
+                    "../../../contracts/substrate-wire/0.33.0/vectors/http/image-create-without-the-fact-is-unserved.json"
+                ),
+            ),
+            (
+                substrate_wire::IMAGE_MOUNT_TARGET_ABSENT,
+                Call::Deploy,
+                include_str!(
+                    "../../../contracts/substrate-wire/0.33.0/vectors/http/image-start-with-a-mount-beneath-an-absent-path-is-refused.json"
+                ),
+            ),
+            (
+                substrate_wire::IMAGE_ENV_PWD_UNSERVED,
+                Call::Deploy,
+                include_str!(
+                    "../../../contracts/substrate-wire/0.33.0/vectors/http/image-start-setting-pwd-is-refused.json"
+                ),
+            ),
+            (
+                substrate_wire::WORKLOAD_NOT_FOUND,
+                Call::Get,
+                include_str!(
+                    "../../../contracts/substrate-wire/0.33.0/vectors/http/workload-get-of-no-workload-is-not-found.json"
+                ),
+            ),
+            (
+                substrate_wire::WORKLOAD_NOT_STOPPED,
+                Call::Delete,
+                include_str!(
+                    "../../../contracts/substrate-wire/0.33.0/vectors/http/workload-delete-of-a-running-workload-is-not-stopped.json"
+                ),
+            ),
+        ];
+        let expected_codes: BTreeSet<&str> = substrate_wire::WORKLOAD_REFUSALS
+            .iter()
+            .map(|refusal| refusal.code)
+            .chain([
+                "request.schema-invalid",
+                substrate_wire::IMAGE_NOT_FOUND,
+                substrate_wire::IMAGE_ARCHIVE_UNSERVED,
+                substrate_wire::IMAGE_MOUNT_TARGET_ABSENT,
+                substrate_wire::IMAGE_ENV_PWD_UNSERVED,
+            ])
+            .collect();
+        let named: BTreeSet<&str> = table.iter().map(|(code, _, _)| *code).collect();
+        assert_eq!(
+            named, expected_codes,
+            "the table has one row per served code"
+        );
+        assert_eq!(table.len(), expected_codes.len(), "no code has two rows");
+
+        let answers: Vec<(u16, Vec<u8>)> = table
+            .iter()
+            .map(|(code, _, vector)| {
+                let vector: Value = serde_json::from_str(vector).expect("refusal vector");
+                let response = vector
+                    .pointer("/expected/response")
+                    .expect("vector response");
+                assert_eq!(
+                    response.pointer("/body/error/code").and_then(Value::as_str),
+                    Some(*code),
+                    "the row's vector answers its code"
+                );
+                let status = response
+                    .get("status")
+                    .and_then(Value::as_u64)
+                    .and_then(|status| u16::try_from(status).ok())
+                    .expect("vector status");
+                let body = serde_json::to_vec(response.get("body").expect("vector body"))
+                    .expect("vector body JSON");
+                (status, body)
+            })
+            .collect();
+        let heads: Vec<&'static str> = table
+            .iter()
+            .map(|(_, call, _)| match call {
+                Call::Deploy => "POST /v1/workloads HTTP/1.1\r\n",
+                Call::Get => "GET /v1/workloads/wl_absent HTTP/1.1\r\n",
+                Call::Delete => "DELETE /v1/workloads/wl_01JADR0056VECTOR0000000001 HTTP/1.1\r\n",
+            })
+            .collect();
+
+        let temporary = crate::test_unix_socket::tempdir("daemon.sock");
+        let socket = temporary.path().join("daemon.sock");
+        let listener = UnixListener::bind(&socket).expect("bind fake daemon");
+        let machine = machine_answer();
+        let stub_answers = answers.clone();
+        let server = tokio::spawn(async move {
+            answer_one(
+                &listener,
+                "GET /v1/machine HTTP/1.1\r\n",
+                "200 OK",
+                &machine,
+            )
+            .await;
+            for (head, (status, body)) in heads.into_iter().zip(stub_answers) {
+                answer_one(&listener, head, &format!("{status} Refused"), &body).await;
+            }
+        });
+        let client = Client::builder()
+            .unix_socket(&socket)
+            .connect()
+            .await
+            .expect("connect fake daemon");
+        for ((code, call, _), (status, _)) in table.iter().zip(&answers) {
+            let error = match call {
+                Call::Deploy => vector_deploy(&client).deploy().await.map(drop),
+                Call::Get => client.get_workload("wl_absent").await.map(drop),
+                Call::Delete => client
+                    .delete_workload(VECTOR_WORKLOAD, None)
+                    .await
+                    .map(drop),
+            }
+            .expect_err("the stub refuses every row");
+            let SdkError::Refusal(refusal) = error else {
+                panic!("{code}: {error:?} is not a refusal")
+            };
+            assert_eq!(refusal.code, *code);
+            assert_eq!(refusal.status, Some(*status), "{code}");
+        }
+        server.await.expect("fake daemon task");
+    }
+
     /// Design 18: a Git workspace create whose reply is lost is recovered like every other
     /// create. The ledger's stored answer is returned; when the ledger has no row, the identical
     /// request is sent once more with its source authority; and when the ledger cannot be asked
@@ -3991,6 +4440,18 @@ mod tests {
             let output = exec.output(substrate_wire::OutputStream::Stdout).await;
             refused(named, "Exec::output", word, output);
             refused(named, "Exec::retire", word, exec.retire().await);
+
+            let named = "workload id";
+            let got = client.get_workload(word).await;
+            refused(named, "Client::get_workload", word, got);
+            let stopped = client.stop_workload(word, None).await;
+            refused(named, "Client::stop_workload", word, stopped);
+            let started = client.start_workload(word, None).await;
+            refused(named, "Client::start_workload", word, started);
+            let deleted = client.delete_workload(word, None).await;
+            refused(named, "Client::delete_workload", word, deleted);
+            let logs = client.workload_logs(word).await;
+            refused(named, "Client::workload_logs", word, logs);
 
             let named = "session id";
             let mut session = session_of(word);

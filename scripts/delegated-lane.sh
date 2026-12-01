@@ -772,11 +772,18 @@ fi
 echo "delegated-lane: shipped daemon ${daemon_bin}"
 
 # Required by its line: a writable-root or working-directory case that reported itself absent
-# would exit 0 too.
+# would exit 0 too. The workload cases (ADR 0056) are one function on one daemon; `cargo test`
+# kills nothing, so it asserts its own elapsed time under 60 s and prints
+# `sdk workload elapsed <ms>`, which is required here too.
 SUBSTRATE_TEST_DAEMON="${daemon_bin}" require_executed -p b10x-substrate-sdk managed \
   'sdk writable root delegated: executed' \
   'sdk workdir delegated: executed' \
-  'sdk oci image delegated: executed'
+  'sdk oci image delegated: executed' \
+  'sdk workload delegated: executed' \
+  'sdk workload supervised delegated: executed' \
+  'sdk workload deploy replay delegated: executed' \
+  'sdk workload start list get delegated: executed' \
+  'sdk workload elapsed '
 
 # The CLI's retried `session signal` signals a live session, retires it and signals again under
 # the same operation id. Its retried `exec run` runs a program, destroys the workspace, runs

@@ -891,7 +891,9 @@ pub(crate) fn decode_result<T: DeserializeOwned>(response: &HttpResponse) -> Res
     }
     let failure: substrate_wire::Failure = serde_json::from_slice(&response.body)
         .map_err(|error| SdkError::Protocol(error.to_string()))?;
-    Err(SdkError::Refusal(failure.error.into()))
+    let mut refusal: crate::Refusal = failure.error.into();
+    refusal.status = Some(response.status);
+    Err(SdkError::Refusal(refusal))
 }
 
 /// What an identifier names. A refusal of [`id_segment`] says which.
@@ -903,6 +905,7 @@ pub(crate) enum IdKind {
     Process,
     Snapshot,
     Operation,
+    Workload,
 }
 
 impl IdKind {
@@ -914,6 +917,7 @@ impl IdKind {
             Self::Process => "process",
             Self::Snapshot => "snapshot",
             Self::Operation => "operation",
+            Self::Workload => "workload",
         }
     }
 }
@@ -926,7 +930,9 @@ impl IdKind {
 ///
 /// An operation id has the wire's published form, [`substrate_wire::validate_operation_id`]. The
 /// wire crate exports no predicate for a workspace, exec, session, process or snapshot id, so
-/// each of those is held to what any one segment is: not empty, not `.` or `..`, and without
+/// each of those is held to what any one segment is; a workload id is held to the same, so that
+/// the daemon, not the SDK, answers a word of another form `workload.not-found`. One segment is
+/// not empty, not `.` or `..`, and without
 /// `/`, `?`, `#`, `%` and control characters. Whether such a segment names a resource is the
 /// daemon's answer. A file path is not an identifier: it fills the route's catch-all through
 /// [`encode_path`], after `substrate_wire::validate_relative_path`. A directory page's path is
