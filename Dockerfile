@@ -47,7 +47,7 @@ FROM rust:1.97-bookworm@sha256:0e2bcaef56d041a486784e54104a81aebe0da44bd03019bd7
 RUN apt-get update && \
     apt-get install -y --no-install-recommends meson ninja-build pkg-config libcap-dev && \
     rm -rf /var/lib/apt/lists/* && \
-    curl -fL https://github.com/containers/bubblewrap/releases/download/v0.11.2/bubblewrap-0.11.2.tar.xz -o /tmp/bubblewrap.tar.xz && \
+    curl --fail --location --retry 5 --retry-all-errors --retry-delay 5 https://github.com/containers/bubblewrap/releases/download/v0.11.2/bubblewrap-0.11.2.tar.xz -o /tmp/bubblewrap.tar.xz && \
     echo '69abc30005d2186baf7737feacd8da35633b93cf5af38838ecff17c5f8e924f6  /tmp/bubblewrap.tar.xz' | sha256sum -c - && \
     tar -xJf /tmp/bubblewrap.tar.xz -C /tmp && \
     meson setup /tmp/bubblewrap-build /tmp/bubblewrap-0.11.2 --prefix=/usr \
