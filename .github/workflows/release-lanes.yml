@@ -9,11 +9,13 @@
 # binaries and runs `release.yml`'s own checks of them, and records nothing.
 #
 # Setup the lanes need and a fresh hosted VM lacks, each done as root here and nowhere else:
-#   * confinement: bubblewrap and `/usr/bin/socat`; an AppArmor profile granting `userns` to
-#     `/usr/bin/bwrap` only, because Ubuntu 24.04 restricts unprivileged user namespaces
-#     (`kernel.apparmor_restrict_unprivileged_userns`) and the restriction stays on for every other
-#     binary; and a systemd user manager for the runner user (linger), because
-#     `scripts/delegated-lane.sh` asks that manager for its delegated scope. The runner's own
+#   * confinement: bubblewrap 0.11.2, built from the tarball and sha256 `Dockerfile` pins and
+#     installed at `/usr/bin/bwrap` (apt's 0.9.0 lacks `--overlay-src`), and `/usr/bin/socat`;
+#     an AppArmor profile granting `userns` to `/usr/bin/bwrap` only, because Ubuntu 24.04
+#     restricts unprivileged user namespaces (`kernel.apparmor_restrict_unprivileged_userns`) and
+#     the restriction stays on for every other binary; and a systemd user manager for the runner
+#     user (linger), because `scripts/delegated-lane.sh` asks that manager for its delegated
+#     scope. The runner's own
 #     process is in a root-owned system cgroup the user manager cannot move it out of, so the
 #     script runs in a transient user service and asks for its scope from there. That service
 #     gets the runner shell's open-file limit: under systemd's default soft limit of 1024 the
@@ -86,10 +88,27 @@ jobs:
           cargo --version
 
       - name: Give the VM bubblewrap, its user-namespace grant and a user manager
+        env:
+          BUBBLEWRAP_VERSION: 0.11.2
+          BUBBLEWRAP_SHA256: 69abc30005d2186baf7737feacd8da35633b93cf5af38838ecff17c5f8e924f6
         run: |
           set -euo pipefail
           sudo apt-get -o DPkg::Lock::Timeout=600 update -q
-          sudo apt-get -o DPkg::Lock::Timeout=600 install -y -q --no-install-recommends bubblewrap socat strace
+          sudo apt-get -o DPkg::Lock::Timeout=600 install -y -q --no-install-recommends socat strace meson ninja-build pkg-config libcap-dev
+          src="$RUNNER_TEMP/bubblewrap"
+          mkdir -p "$src"
+          curl --fail --location --retry 3 --retry-all-errors --connect-timeout 20 --max-time 120 \
+            "https://github.com/containers/bubblewrap/releases/download/v${BUBBLEWRAP_VERSION}/bubblewrap-${BUBBLEWRAP_VERSION}.tar.xz" \
+            --output "$src/bubblewrap.tar.xz"
+          echo "$BUBBLEWRAP_SHA256  $src/bubblewrap.tar.xz" | sha256sum --check --strict
+          tar -xJf "$src/bubblewrap.tar.xz" -C "$src"
+          meson setup "$src/build" "$src/bubblewrap-${BUBBLEWRAP_VERSION}" --prefix=/usr \
+            -Dsupport_setuid=false -Dtests=false -Dman=disabled \
+            -Dbash_completion=disabled -Dzsh_completion=disabled -Dselinux=disabled
+          meson compile -C "$src/build"
+          sudo install -o 0 -g 0 -m 0755 "$src/build/bwrap" /usr/bin/bwrap
+          test "$(command -v bwrap)" = /usr/bin/bwrap
+          test "$(bwrap --version)" = "bubblewrap ${BUBBLEWRAP_VERSION}"
           sudo tee /etc/apparmor.d/substrate-lane-bwrap >/dev/null <<'EOF'
           abi <abi/4.0>,
           include <tunables/global>
@@ -114,6 +133,36 @@ jobs:
           echo "user manager controllers: $(cat "/sys/fs/cgroup/user.slice/user-${uid}.slice/user@${uid}.service/cgroup.controllers")"
           echo "own cgroup: $(cat /proc/self/cgroup)"
           df -h / /mnt || true
+
+      # Throwaway probe of story:oci-run-writes-to-a-private-top-removed-at-its-end (§ Before
+      # implementation): an overlay with a private top in bubblewrap's user namespace on this VM.
+      # Remove this step once the story records its result.
+      - name: Probe an overlay root with a private top
+        shell: sh -eu {0}
+        run: |
+          base="$RUNNER_TEMP/overlay-probe"
+          tree="$base/tree"
+          fail() {
+            echo "overlay probe: failed $*"
+            exit 1
+          }
+          digest() {
+            (cd "$tree" && { find . -printf '%p %y %m %s %l\n' | LC_ALL=C sort; find . -type f -exec sha256sum {} + | LC_ALL=C sort; }) | sha256sum
+          }
+          mkdir -p "$tree/etc" "$tree/usr"
+          echo 'ID=probe' > "$tree/etc/os-release"
+          before=$(digest)
+          status=0
+          out=$(bwrap --unshare-user --disable-userns --unshare-pid --die-with-parent \
+            --overlay-src "$tree" --tmp-overlay / \
+            --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib64 /lib64 \
+            --proc /proc --dev /dev \
+            -- /bin/sh -c 'echo one > /etc/written && cat /etc/written' 2>&1) || status=$?
+          [ "$status" -eq 0 ] || fail "bwrap exited ${status}: $(printf '%s' "$out" | tr '\n' ' ')"
+          [ "$out" = one ] || fail "read back '$(printf '%s' "$out" | tr '\n' ' ')', not 'one'"
+          [ ! -e "$tree/etc/written" ] || fail "the write reached the tree on the host"
+          [ "$(digest)" = "$before" ] || fail "the tree on the host changed"
+          echo "overlay probe: ok"
 
       - name: Run the delegated lane
         id: lane
